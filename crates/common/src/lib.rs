@@ -13,6 +13,7 @@
 pub mod bgp;
 pub mod config;
 pub mod mitigation;
+pub mod module;
 pub mod plan;
 
 pub use config::{Config, ConfigError};

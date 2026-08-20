@@ -30,7 +30,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use filterframe_bgp::MockSpeaker;
 use filterframe_common::Config;
 use filterframe_common::config::{BgpMode, Mode};
+use filterframe_common::module::TierModule;
 use filterframe_policy::HttpPolicySource;
+use filterframe_rtbh::RtbhModule;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 use signal_hook::iterator::Signals;
 
@@ -189,7 +191,36 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
         );
     }
 
-    let mut reconciler = Reconciler::new(current.clone(), policy, MockSpeaker::new());
+    // Modules are constructed from their own sections and validate their own
+    // directives, so a typo in a safety guard fails here rather than being
+    // silently absent at three in the morning.
+    let mut modules: Vec<Box<dyn TierModule>> = Vec::new();
+    for section in &current.modules {
+        match section.name.as_str() {
+            "rtbh" => {
+                let mut m = RtbhModule::new();
+                m.configure(section)
+                    .map_err(|e| RunError::Startup(format!("module rtbh: {e}")))?;
+                modules.push(Box::new(m));
+            }
+            other => {
+                return Err(RunError::Startup(format!(
+                    "line {}: no module named `{}` is built into this binary",
+                    section.line, other
+                )));
+            }
+        }
+    }
+    // A tier with no module cannot be served, and a rule selecting it would
+    // fire into nothing. Better to say so at startup than to look healthy.
+    if modules.is_empty() {
+        tracing::warn!(
+            "no mitigation modules are configured; filterframe will poll and decide, \
+             and hold nothing"
+        );
+    }
+
+    let mut reconciler = Reconciler::new(current.clone(), policy, MockSpeaker::new(), modules);
     let mut next_tick = std::time::Instant::now();
 
     loop {
@@ -237,7 +268,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
 
         let now = std::time::Instant::now();
         if now >= next_tick {
-            let outcome = runtime.block_on(reconciler.tick());
+            let outcome = runtime.block_on(reconciler.tick(now));
             if let Some(line) = tick_log_line(&outcome) {
                 tracing::info!("{line}");
             }

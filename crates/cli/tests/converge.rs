@@ -17,7 +17,10 @@ use filterframe_common::Config;
 use filterframe_common::mitigation::{
     ActionType, Mitigation, MitigationStatus, MitigationView, StaleReason,
 };
+use filterframe_common::module::TierModule;
 use filterframe_policy::PolicySource;
+use filterframe_rtbh::RtbhModule;
+use std::time::Instant;
 
 // The binary's own reconciler, compiled into this test. The allow is scoped to
 // this copy: the daemon uses every item here, but an integration test exercises
@@ -123,6 +126,25 @@ fn stale(why: StaleReason) -> MitigationView {
     }
 }
 
+/// The RTBH module with its damping wound right down, so tests that are about
+/// convergence are not also about dwell timers. The damping itself has its own
+/// tests in the module crate.
+fn modules() -> Vec<Box<dyn TierModule>> {
+    use filterframe_common::config::{ModuleSection, RawDirective};
+    let mut m = RtbhModule::new();
+    m.configure(&ModuleSection {
+        name: "rtbh".into(),
+        directives: vec![RawDirective {
+            key: "withdraw-hold".into(),
+            args: vec!["0s".into()],
+            line: 1,
+        }],
+        line: 0,
+    })
+    .unwrap();
+    vec![Box::new(m)]
+}
+
 async fn speaker() -> MockSpeaker {
     MockSpeaker::new()
         .with_peers(&[("t1", "203.0.113.1")])
@@ -138,9 +160,10 @@ async fn a_new_mitigation_is_announced_once() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "198.51.100.5")]]),
         s.clone(),
+        modules(),
     );
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert!(out.fresh);
     assert_eq!(out.originated, 1);
     assert_eq!(s.originated().await.len(), 1);
@@ -148,7 +171,7 @@ async fn a_new_mitigation_is_announced_once() {
     // A second tick with the same world must do nothing at all. Level-triggered
     // convergence means a steady state is silent.
     s.clear_calls().await;
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.originated, 0);
     assert_eq!(out.withdrawn, 0);
     assert!(
@@ -164,12 +187,13 @@ async fn an_ended_mitigation_is_withdrawn() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "198.51.100.5")], vec![]]),
         s.clone(),
+        modules(),
     );
 
-    r.tick().await;
+    r.tick(Instant::now()).await;
     assert_eq!(s.originated().await.len(), 1);
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.withdrawn, 1);
     assert!(s.originated().await.is_empty());
 }
@@ -201,16 +225,17 @@ async fn stale_never_tears_down() {
                 stale(reason.clone()),
             ]),
             s.clone(),
+            modules(),
         );
 
-        r.tick().await;
+        r.tick(Instant::now()).await;
         assert_eq!(s.originated().await.len(), 1, "setup failed for {reason:?}");
 
         s.clear_calls().await;
         // Twenty ticks of sustained failure. There is no age at which "I cannot
         // reach my policy engine" becomes "there is no attack".
         for _ in 0..20 {
-            let out = r.tick().await;
+            let out = r.tick(Instant::now()).await;
             assert!(!out.fresh, "{reason:?} should be stale");
             assert_eq!(out.withdrawn, 0, "{reason:?} withdrew something");
         }
@@ -245,13 +270,14 @@ async fn recovering_from_stale_does_not_churn() {
             MitigationView::Fresh(vec![mitigation("m1", "198.51.100.5")]),
         ]),
         s.clone(),
+        modules(),
     );
 
-    r.tick().await;
-    r.tick().await;
+    r.tick(Instant::now()).await;
+    r.tick(Instant::now()).await;
     s.clear_calls().await;
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert!(out.fresh);
     assert_eq!(out.originated, 0, "already held; must not re-announce");
     assert!(s.mutating_calls().await.is_empty());
@@ -274,12 +300,13 @@ async fn a_continuously_wanted_engagement_is_never_touched_again() {
             vec![mitigation("m1", "198.51.100.5")],
         ]),
         s.clone(),
+        modules(),
     );
 
-    r.tick().await;
+    r.tick(Instant::now()).await;
     s.clear_calls().await;
-    r.tick().await;
-    r.tick().await;
+    r.tick(Instant::now()).await;
+    r.tick(Instant::now()).await;
 
     assert!(
         s.mutating_calls().await.is_empty(),
@@ -303,12 +330,13 @@ async fn sibling_victims_are_independent_host_routes() {
             vec![mitigation("m1", "198.51.100.5")],
         ]),
         s.clone(),
+        modules(),
     );
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.originated, 2);
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.withdrawn, 1);
     assert_eq!(s.originated().await.len(), 1);
 }
@@ -322,9 +350,10 @@ async fn a_victim_outside_the_authority_is_counted_not_announced() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "203.0.113.77")]]),
         s.clone(),
+        modules(),
     );
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.originated, 0);
     assert_eq!(out.unhandled, 1);
     assert!(s.mutating_calls().await.is_empty());
@@ -339,15 +368,16 @@ async fn a_failed_origination_is_retried_next_tick() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "198.51.100.5")]]),
         s.clone(),
+        modules(),
     );
 
     s.inject(filterframe_bgp::mock::Fault::Unreachable).await;
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.originated, 0);
     assert_eq!(out.failed, 1);
     assert!(s.originated().await.is_empty());
 
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.originated, 1, "the next tick must retry");
 }
 
@@ -361,14 +391,15 @@ async fn an_unreadable_speaker_produces_no_actions() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "198.51.100.5")]]),
         s.clone(),
+        modules(),
     );
-    r.tick().await;
+    r.tick(Instant::now()).await;
 
     s.clear_calls().await;
     s.inject(filterframe_bgp::mock::Fault::Unreachable).await;
     // The injected fault lands on list_originated, which is the first call the
     // tick makes against the speaker.
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(out.withdrawn, 0);
     assert_eq!(out.originated, 0);
 }
@@ -382,13 +413,14 @@ async fn an_unknown_outcome_does_not_cause_a_double_announce() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "198.51.100.5")]]),
         s.clone(),
+        modules(),
     );
 
     s.inject(filterframe_bgp::mock::Fault::Unknown).await;
-    r.tick().await;
+    r.tick(Instant::now()).await;
 
     s.clear_calls().await;
-    let out = r.tick().await;
+    let out = r.tick(Instant::now()).await;
     assert_eq!(
         out.originated, 0,
         "the path was already recorded; announcing again would be a duplicate"
@@ -405,12 +437,13 @@ async fn a_confirmed_empty_world_does_release() {
         config(),
         Scripted::fresh(vec![vec![mitigation("m1", "198.51.100.5")], vec![]]),
         s.clone(),
+        modules(),
     );
 
-    r.tick().await;
+    r.tick(Instant::now()).await;
     assert_eq!(s.originated().await.len(), 1);
 
-    r.tick().await;
+    r.tick(Instant::now()).await;
     assert!(
         s.originated().await.is_empty(),
         "a fresh empty view must release, or nothing could ever end"

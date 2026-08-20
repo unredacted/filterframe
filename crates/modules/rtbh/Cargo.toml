@@ -1,0 +1,13 @@
+[package]
+name = "filterframe-rtbh"
+description = "The fast mitigation tier: remotely triggered blackholing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+filterframe-common.workspace = true
+ipnet.workspace = true
+tracing.workspace = true

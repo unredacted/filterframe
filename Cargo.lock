@@ -300,6 +300,7 @@ dependencies = [
  "filterframe-bgp",
  "filterframe-common",
  "filterframe-policy",
+ "filterframe-rtbh",
  "libc",
  "serde_json",
  "signal-hook",
@@ -330,6 +331,15 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "filterframe-rtbh"
+version = "0.0.1"
+dependencies = [
+ "filterframe-common",
+ "ipnet",
  "tracing",
 ]
 

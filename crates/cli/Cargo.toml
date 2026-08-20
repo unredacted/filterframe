@@ -15,6 +15,7 @@ path = "src/main.rs"
 filterframe-bgp.workspace = true
 filterframe-common.workspace = true
 filterframe-policy.workspace = true
+filterframe-rtbh.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
