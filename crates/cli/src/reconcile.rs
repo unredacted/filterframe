@@ -33,7 +33,7 @@ use std::time::Instant;
 use filterframe_common::bgp::{OriginateRequest, PathKey, RouteOriginator};
 use filterframe_common::config::Config;
 use filterframe_common::mitigation::MitigationView;
-use filterframe_common::module::TierModule;
+use filterframe_common::module::{ReturnPath, TierModule};
 use filterframe_common::plan::desired_state;
 use filterframe_policy::PolicySource;
 
@@ -95,6 +95,17 @@ where
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Tell every module whether the return path is usable.
+    ///
+    /// Forwarded rather than queried, because the probe runs on a faster
+    /// cadence than the tick: a tunnel dying while diverted must not wait out a
+    /// tick interval to be noticed.
+    pub fn set_return_path(&mut self, path: ReturnPath, now: Instant) {
+        for module in &mut self.modules {
+            module.set_return_path(path, now);
+        }
     }
 
     /// Everything the speaker currently holds, for `status` and the metrics.

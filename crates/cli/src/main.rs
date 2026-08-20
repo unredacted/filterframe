@@ -17,6 +17,7 @@ mod logging;
 mod metrics;
 mod plan_cmd;
 mod presence;
+mod probe;
 mod reconcile;
 mod status;
 

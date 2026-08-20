@@ -41,6 +41,7 @@ use crate::atomic;
 use crate::logging;
 use crate::metrics::Metrics;
 use crate::presence;
+use crate::probe::ReturnPathProbe;
 use crate::reconcile::{Reconciler, tick_log_line};
 use crate::status;
 
@@ -198,6 +199,7 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
     // directives, so a typo in a safety guard fails here rather than being
     // silently absent at three in the morning.
     let mut modules: Vec<Box<dyn TierModule>> = Vec::new();
+    let mut return_probe: Option<ReturnPathProbe> = None;
     for section in &current.modules {
         match section.name.as_str() {
             "rtbh" => {
@@ -210,6 +212,17 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
                 let mut m = ScrubDivertModule::new();
                 m.configure(section)
                     .map_err(|e| RunError::Startup(format!("module scrub-divert: {e}")))?;
+                // The tier is gated on the return path, so the probe is built
+                // from the module's own configuration rather than a second
+                // place an operator has to keep in step.
+                if let Some(iface) = m.return_tunnel() {
+                    return_probe = Some(ReturnPathProbe::new(iface));
+                } else {
+                    tracing::warn!(
+                        "scrub-divert has no `return-tunnel`; diversion will not be gated on \
+                         the return path, so a dead tunnel will not stop a divert"
+                    );
+                }
                 modules.push(Box::new(m));
             }
             other => {
@@ -301,7 +314,27 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
             }
         }
 
+        // The return path is checked on its own cadence, not the tick's: a
+        // tunnel that dies while diverted is an outage for the whole prefix,
+        // and waiting out a tick interval to notice is a second too long.
         let now = std::time::Instant::now();
+        if let Some(probe) = &mut return_probe {
+            let before = probe.gate().allows_divert();
+            let gate = probe.poll(now).clone();
+            if before != gate.allows_divert() {
+                if gate.allows_divert() {
+                    tracing::info!(interface = probe.interface(), "return path is usable again");
+                } else {
+                    tracing::error!(
+                        interface = probe.interface(),
+                        state = %gate.describe(),
+                        "return path is not usable; diversion is blocked"
+                    );
+                }
+            }
+            reconciler.set_return_path(gate.as_return_path(), now);
+        }
+
         if now >= next_tick {
             let outcome = runtime.block_on(reconciler.tick(now));
             if let Some(line) = tick_log_line(&outcome) {

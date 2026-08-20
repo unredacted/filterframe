@@ -74,6 +74,37 @@ pub struct TierOutcome {
     pub dwelling: Vec<(PathKey, u64)>,
 }
 
+/// What is known about the path scrubbed traffic returns over.
+///
+/// Three-valued on purpose. `Blocked` and `Down` both prevent a *new*
+/// diversion, but only `Down` justifies tearing down a working one — an
+/// unreadable sysfs file is a bad reason to move a customer's prefix across the
+/// Internet, and collapsing the two would make it one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReturnPath {
+    /// Confirmed usable.
+    Up,
+    /// Cannot be confirmed. Blocks engaging; does not tear anything down.
+    Blocked,
+    /// Confirmed unusable. While diverted this is an emergency: clean traffic
+    /// is entering a tunnel that goes nowhere, which is a hard outage for the
+    /// whole prefix rather than just the victim.
+    Down,
+}
+
+impl ReturnPath {
+    /// Whether a new diversion may begin.
+    pub fn allows_engage(self) -> bool {
+        matches!(self, Self::Up)
+    }
+
+    /// Whether an engaged diversion must be undone now.
+    pub fn demands_return(self) -> bool {
+        matches!(self, Self::Down)
+    }
+}
+
 /// One mitigation mechanism.
 ///
 /// Implementations live in their own crates under `crates/modules/`, depend
@@ -108,6 +139,13 @@ pub trait TierModule: Send {
     /// the bounded exception that stops an engine outage leaving an address
     /// dark forever.
     fn hold_only(&mut self, now: Instant) -> TierOutcome;
+
+    /// Report whether the return path for scrubbed traffic is usable.
+    ///
+    /// A no-op for tiers that do not depend on one. The divert tier gates on
+    /// [`ReturnPath::allows_engage`] and treats [`ReturnPath::demands_return`]
+    /// while engaged as an emergency.
+    fn set_return_path(&mut self, _path: ReturnPath, _now: Instant) {}
 
     /// Serialise whatever this module must remember across a restart.
     ///

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use filterframe_common::bgp::PathKey;
 use filterframe_common::config::{ModuleSection, Tier, parse_duration};
 use filterframe_common::module::{
-    Refusal, TierModule, TierOutcome, directive, directives, reject_unknown,
+    Refusal, ReturnPath, TierModule, TierOutcome, directive, directives, reject_unknown,
 };
 use filterframe_common::plan::Engagement;
 use ipnet::IpNet;
@@ -193,10 +193,11 @@ impl ScrubDivertModule {
     /// Going down while diverted is the most urgent event in the daemon: clean
     /// traffic is being sent into a tunnel that goes nowhere, which is an
     /// outage for the whole prefix rather than just the victim.
-    pub fn set_return_path(&mut self, up: bool, now: Instant) {
-        let was = self.return_path_up;
-        self.return_path_up = up;
-        if was && !up {
+    fn apply_return_path(&mut self, path: ReturnPath, now: Instant) {
+        self.return_path_up = path.allows_engage();
+        // Only a *confirmed* failure undoes a working diversion. A path we
+        // merely cannot read blocks new engagements and nothing more.
+        if path.demands_return() {
             for (prefix, d) in self.diverts.iter_mut() {
                 if d.machine.state == State::Diverted {
                     tracing::error!(
@@ -261,6 +262,10 @@ impl ScrubDivertModule {
 impl TierModule for ScrubDivertModule {
     fn tier(&self) -> Tier {
         Tier::Divert
+    }
+
+    fn set_return_path(&mut self, path: ReturnPath, now: Instant) {
+        self.apply_return_path(path, now);
     }
 
     fn configure(&mut self, section: &ModuleSection) -> Result<(), String> {
