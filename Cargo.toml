@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/common",
+    "crates/policy",
     "crates/cli",
 ]
 # Nothing is excluded. packetframe excludes its BPF crates because they need a
@@ -27,6 +28,7 @@ repository = "https://github.com/unredacted/filterframe"
 
 [workspace.dependencies]
 filterframe-common = { path = "crates/common" }
+filterframe-policy = { path = "crates/policy" }
 
 # Errors are scoped thiserror enums at each boundary, and their variants exist
 # to drive a decision — an exit code, a refusal, a retry-or-not. Internal
@@ -57,12 +59,32 @@ serde_json = "1.0"
 libc = "0.2"
 signal-hook = "0.4"
 
+# Scoped to what the policy client and, later, the BGP runtime actually need.
+# No `fs` — every file this daemon writes goes through the sync atomic
+# write-then-rename in the CLI. No `process` — nothing is ever spawned. No
+# `full`, which would pull both in by the back door.
+tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+
+# reqwest 0.13 moved `query` behind a feature, and it is not optional here: the
+# mitigations endpoint is driven by query parameters, and hand-formatting a
+# query string is how you get an encoding bug in a URL carrying a customer's
+# victim address. `form` stays off — every body here is JSON.
+#
+# The feature is `rustls`, not `rustls-tls`: 0.13 renamed it, and every example
+# written before that still says the old name. rustls is also the default TLS
+# backend from 0.13 on, so a musl build needs no OpenSSL.
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "query", "rustls", "http2", "charset"] }
+
+# Jittered exponential backoff. `backoff` is the obvious name and the wrong
+# one — unmaintained since 2021. backon is maintained and leaves the retried
+# future readable at the call site.
+backon = "1.6.0"
+
 # Dependencies land with the slice that needs them rather than up front, so
 # that `cargo tree` always reflects what the binary actually does:
-#   tokio, tokio-util, reqwest, backon  -> the prefixd client and the BGP runtime
-#   tonic, tonic-prost, prost           -> the GoBGP backend
-#   netgauze-bgp-speaker, -bgp-pkt      -> the embedded speaker
-#   governor                            -> per-peer UPDATE pacing
+#   tonic, tonic-prost, prost      -> the GoBGP backend
+#   netgauze-bgp-speaker, -bgp-pkt -> the embedded speaker
+#   governor                       -> per-peer UPDATE pacing
 
 [profile.release]
 lto = "thin"

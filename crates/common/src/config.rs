@@ -230,7 +230,11 @@ impl FromStr for PeerRole {
 }
 
 /// A mitigation mechanism.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+///
+/// `Ord` so that the planner can key a `BTreeMap` on `(Tier, IpNet)` and get a
+/// stable iteration order — status output and log lines that reorder between
+/// ticks are hard to diff during an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tier {
     /// Announce a host route with a blackhole community, dropping the attack

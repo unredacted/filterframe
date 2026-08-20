@@ -11,8 +11,12 @@
 //! knows all of them.
 
 pub mod config;
+pub mod mitigation;
+pub mod plan;
 
 pub use config::{Config, ConfigError};
+pub use mitigation::{Mitigation, MitigationView, StaleReason};
+pub use plan::Plan;
 
 /// Version of the workspace, for `--version` and the `build_info` metric.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -13,6 +13,7 @@
 mod atomic;
 mod daemon;
 mod logging;
+mod plan_cmd;
 mod presence;
 
 use std::path::PathBuf;
@@ -87,6 +88,28 @@ enum Command {
         config: Option<PathBuf>,
     },
 
+    /// Show what filterframe would do with a given set of mitigations.
+    ///
+    /// Prints the decision for every mitigation — which tier, which rule line
+    /// decided it, and why anything was left unhandled — followed by the
+    /// desired set of engagements. Announces nothing and contacts nothing.
+    ///
+    /// With `--from-file` it reads a recorded policy-engine response instead of
+    /// polling, which makes it a genuine dry run of the daemon's reasoning that
+    /// can be exercised offline, in review, and in CI.
+    Plan {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// A recorded `GET /v1/mitigations` response body to reason about.
+        #[arg(long, value_name = "PATH")]
+        from_file: PathBuf,
+
+        /// Emit JSON rather than the human-readable rendering.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print the resolved version.
     ///
     /// Exists as a subcommand as well as a flag so that a package's install
@@ -98,9 +121,10 @@ enum Command {
 impl Command {
     fn config_path(&self) -> PathBuf {
         let explicit = match self {
-            Self::Run { config } | Self::Check { config } | Self::Reconfigure { config } => {
-                config.as_ref()
-            }
+            Self::Run { config }
+            | Self::Check { config }
+            | Self::Reconfigure { config }
+            | Self::Plan { config, .. } => config.as_ref(),
             Self::Version => None,
         };
         explicit
@@ -121,6 +145,25 @@ fn main() -> ExitCode {
         Command::Version => {
             println!("filterframe {}", filterframe_common::VERSION);
             ExitCode::from(EXIT_OK)
+        }
+
+        Command::Plan {
+            from_file, json, ..
+        } => {
+            let cfg = match Config::from_file(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(EXIT_STARTUP_ERROR);
+                }
+            };
+            match plan_cmd::run(&cfg, &from_file, json) {
+                Ok(()) => ExitCode::from(EXIT_OK),
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(EXIT_STARTUP_ERROR)
+                }
+            }
         }
 
         Command::Check { .. } => match Config::from_file(&path) {
