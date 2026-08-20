@@ -14,10 +14,15 @@ path = "src/main.rs"
 [dependencies]
 filterframe-common.workspace = true
 clap.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# Unix, not Linux-only: the daemon loop, signal handling and pidfile identity
+# are portable, and development on macOS has to be able to run `filterframe run`
+# rather than only compile it. Linux-only work (netlink, sysfs) will be gated
+# where it lands, not here.
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 signal-hook.workspace = true
 

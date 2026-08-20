@@ -131,6 +131,7 @@ dependencies = [
  "filterframe-common",
  "libc",
  "signal-hook",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]

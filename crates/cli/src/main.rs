@@ -10,17 +10,31 @@
 //! *adds* BGP objects. It never withdraws a route that is carrying traffic, so
 //! its own death degrades toward normal routing rather than toward an outage.
 
+mod atomic;
+mod daemon;
+mod logging;
+mod presence;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use filterframe_common::Config;
 
 /// Success.
-///
-/// The rest of the exit-code contract lands with the code that returns it:
-/// 1 for a startup refusal (config, validation, engage), 2 for a post-engage
-/// runtime failure, 3 for `plan --exit-on-drift` finding a delta. Declaring
-/// them before anything can return them would only be a dead-code allow.
 const EXIT_OK: u8 = 0;
+/// Refused before anything was announced: bad configuration, failed validation,
+/// or a startup precondition that did not hold.
+const EXIT_STARTUP_ERROR: u8 = 1;
+/// The daemon was running and something failed afterwards.
+const EXIT_RUNTIME_ERROR: u8 = 2;
+
+/// Where the daemon looks when `--config` is not given.
+///
+/// Deliberately not the shipped `example.conf`: that file is a document, and an
+/// operator who has not yet written a configuration should get "no such file"
+/// rather than a daemon that starts with someone else's peers.
+const DEFAULT_CONFIG: &str = "/etc/filterframe/filterframe.conf";
 
 #[derive(Parser)]
 #[command(
@@ -36,21 +50,163 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print the resolved version and build identity.
+    /// Run the daemon in the foreground.
+    ///
+    /// filterframe does not fork. systemd is the supervisor, and a daemon that
+    /// backgrounds itself only makes supervision harder. The process runs until
+    /// SIGTERM or SIGINT, reloads on SIGHUP, and leaves its announcements in
+    /// place when it exits — they are protecting something, and a restart must
+    /// not un-blackhole a host mid-attack.
+    Run {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    /// Parse and validate a configuration without starting anything.
+    ///
+    /// Checks the grammar and every cross-section rule — that peers can serve
+    /// the tiers they are allowed, that the authority boundary covers what the
+    /// modules want to announce, that no rule is shadowed by an earlier one.
+    /// Touches no network and no router.
+    Check {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    /// Reload a running daemon's configuration.
+    ///
+    /// Sends SIGHUP and waits for the daemon to say what happened, so this
+    /// exits non-zero when an edit is refused rather than leaving you to read
+    /// the journal. Equivalent to `systemctl reload filterframe`.
+    ///
+    /// Directives bound at startup — the BGP section, the peer list, the
+    /// operating mode — are refused by name. The running configuration always
+    /// stays in force.
+    Reconfigure {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+
+    /// Print the resolved version.
     ///
     /// Exists as a subcommand as well as a flag so that a package's install
-    /// verification has one command that exercises argument parsing and exits
-    /// zero without needing a configuration file to be present.
+    /// verification has one command exercising argument parsing that exits zero
+    /// with no configuration file present.
     Version,
 }
 
+impl Command {
+    fn config_path(&self) -> PathBuf {
+        let explicit = match self {
+            Self::Run { config } | Self::Check { config } | Self::Reconfigure { config } => {
+                config.as_ref()
+            }
+            Self::Version => None,
+        };
+        explicit
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG))
+    }
+}
+
 fn main() -> ExitCode {
+    // First statement, before argument parsing: a configuration that fails to
+    // parse is itself worth logging, and there is no earlier moment to be ready.
+    let filter_source = logging::init();
+
     let cli = Cli::parse();
+    let path = cli.command.config_path();
 
     match cli.command {
         Command::Version => {
             println!("filterframe {}", filterframe_common::VERSION);
             ExitCode::from(EXIT_OK)
+        }
+
+        Command::Check { .. } => match Config::from_file(&path) {
+            Ok(cfg) => {
+                println!("{} is valid", path.display());
+                println!("  node-id      {}", cfg.global.node_id);
+                println!("  mode         {}", cfg.global.mode.as_str());
+                println!("  bgp          {}", cfg.bgp.mode.as_str());
+                println!("  peers        {}", cfg.peers.len());
+                println!("  tier rules   {}", cfg.tier_rules.len());
+                println!("  modules      {}", cfg.modules.len());
+                ExitCode::from(EXIT_OK)
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(EXIT_STARTUP_ERROR)
+            }
+        },
+
+        Command::Reconfigure { .. } => {
+            let cfg = match Config::from_file(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Refuse before signalling: there is no point asking a
+                    // healthy daemon to read a file we already know is broken.
+                    eprintln!("{e}");
+                    eprintln!("not signalling the daemon; its running configuration is unchanged");
+                    return ExitCode::from(EXIT_STARTUP_ERROR);
+                }
+            };
+            match daemon::reconfigure(&cfg.global.state_dir) {
+                daemon::ReconfigureOutcome::Applied => {
+                    println!("configuration reloaded");
+                    ExitCode::from(EXIT_OK)
+                }
+                daemon::ReconfigureOutcome::Refused(why) => {
+                    eprintln!("the daemon refused this configuration: {why}");
+                    eprintln!("its running configuration is unchanged");
+                    ExitCode::from(EXIT_STARTUP_ERROR)
+                }
+                daemon::ReconfigureOutcome::NotRunning => {
+                    eprintln!(
+                        "no filterframe is running with state directory {}",
+                        cfg.global.state_dir.display()
+                    );
+                    ExitCode::from(EXIT_STARTUP_ERROR)
+                }
+                daemon::ReconfigureOutcome::TimedOut => {
+                    eprintln!(
+                        "the daemon did not acknowledge within {}s; it may be wedged",
+                        daemon::RECONFIGURE_TIMEOUT.as_secs()
+                    );
+                    ExitCode::from(EXIT_RUNTIME_ERROR)
+                }
+            }
+        }
+
+        Command::Run { .. } => {
+            let cfg = match Config::from_file(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(EXIT_STARTUP_ERROR);
+                }
+            };
+
+            logging::apply_config_level(cfg.global.log_level);
+            if filter_source == logging::FilterSource::Environment {
+                // Said once, out loud: otherwise an operator edits `log-level`,
+                // reloads, sees no change, and has no way to know why.
+                tracing::info!(
+                    "RUST_LOG is set and takes precedence; the configured log-level is inert \
+                     for the life of this process"
+                );
+            }
+
+            match daemon::run(cfg, path) {
+                Ok(daemon::Termination::Requested) => {
+                    tracing::info!("stopped");
+                    ExitCode::from(EXIT_OK)
+                }
+                Err(e @ daemon::RunError::Startup(_)) => {
+                    tracing::error!(error = %e, "refusing to start");
+                    ExitCode::from(EXIT_STARTUP_ERROR)
+                }
+            }
         }
     }
 }
@@ -71,5 +227,27 @@ mod tests {
     #[test]
     fn version_is_not_empty() {
         assert!(!filterframe_common::VERSION.is_empty());
+    }
+
+    #[test]
+    fn config_defaults_to_the_documented_path() {
+        let c = Command::Run { config: None };
+        assert_eq!(c.config_path(), PathBuf::from(DEFAULT_CONFIG));
+    }
+
+    #[test]
+    fn explicit_config_wins() {
+        let c = Command::Check {
+            config: Some(PathBuf::from("/tmp/other.conf")),
+        };
+        assert_eq!(c.config_path(), PathBuf::from("/tmp/other.conf"));
+    }
+
+    /// The default must not be the shipped example: an operator who has written
+    /// no configuration should get "no such file", not a daemon running with
+    /// documentation-range peers.
+    #[test]
+    fn the_default_config_is_not_the_shipped_example() {
+        assert!(!DEFAULT_CONFIG.contains("example"));
     }
 }
