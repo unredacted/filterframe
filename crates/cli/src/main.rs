@@ -14,9 +14,11 @@ mod atomic;
 mod daemon;
 mod journal;
 mod logging;
+mod metrics;
 mod plan_cmd;
 mod presence;
 mod reconcile;
+mod status;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -112,6 +114,51 @@ enum Command {
         json: bool,
     },
 
+    /// Show what filterframe is doing.
+    ///
+    /// Reads the snapshot the daemon publishes to its state directory, so it
+    /// works with no daemon running — which is often exactly why you are
+    /// running it. The daemon's presence is reported as the three-valued thing
+    /// it is: running, not running, or cannot be determined, never guessed.
+    Status {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Emit the raw snapshot as JSON rather than the report.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Explain what filterframe would decide for a hypothetical mitigation.
+    ///
+    /// Answers "why is this blackholed" and "why isn't it" without waiting for
+    /// it to happen again. Prints which rule matched, on which line, and what
+    /// the resulting engagement would be — or why there is none.
+    Explain {
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// The address under attack.
+        victim: std::net::IpAddr,
+
+        /// What the policy engine chose. Rules matching on `action` need this.
+        #[arg(long, default_value = "discard")]
+        action: String,
+
+        /// The attack vector the detector reported.
+        #[arg(long, default_value = "udp_flood")]
+        vector: String,
+
+        /// How long the mitigation has existed, e.g. `30s` or `5m`.
+        #[arg(long, default_value = "60s", value_parser = parse_duration_arg)]
+        age: std::time::Duration,
+
+        /// Observed attack rate, e.g. `2gbps`. Omit to model having no sample,
+        /// which is what a rate rule sees when the history endpoint is empty.
+        #[arg(long, value_parser = parse_bps_arg)]
+        bps: Option<u64>,
+    },
+
     /// Print the resolved version.
     ///
     /// Exists as a subcommand as well as a flag so that a package's install
@@ -126,12 +173,102 @@ impl Command {
             Self::Run { config }
             | Self::Check { config }
             | Self::Reconfigure { config }
-            | Self::Plan { config, .. } => config.as_ref(),
+            | Self::Plan { config, .. }
+            | Self::Status { config, .. }
+            | Self::Explain { config, .. } => config.as_ref(),
             Self::Version => None,
         };
         explicit
             .cloned()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG))
+    }
+}
+
+/// Accept the same duration spellings the config grammar does, so an operator
+/// does not have to learn a second set for the CLI.
+fn parse_duration_arg(s: &str) -> Result<std::time::Duration, String> {
+    filterframe_common::config::parse_duration(s)
+}
+
+fn parse_bps_arg(s: &str) -> Result<u64, String> {
+    filterframe_common::config::parse_bps(s)
+}
+
+/// Dry-run the rule table against one hypothetical mitigation.
+fn explain(
+    cfg: &Config,
+    victim: std::net::IpAddr,
+    action: &str,
+    vector: &str,
+    age: std::time::Duration,
+    bps: Option<u64>,
+) {
+    use filterframe_common::mitigation::{ActionType, Mitigation, MitigationStatus};
+
+    let m = Mitigation {
+        id: "explain".into(),
+        victim,
+        status: MitigationStatus::Active,
+        action: match action {
+            "police" => ActionType::Police,
+            "discard" => ActionType::Discard,
+            other => ActionType::Other(other.to_string()),
+        },
+        vector: vector.to_string(),
+        customer: None,
+        pop: cfg.policy_source.pop.clone(),
+        acknowledged: false,
+        age,
+        ttl_remaining: None,
+        bps,
+    };
+
+    println!("Given a mitigation for {victim}:");
+    println!("  action  {action}");
+    println!("  vector  {vector}");
+    println!("  age     {}s", age.as_secs());
+    match bps {
+        Some(v) => println!("  rate    {v} bps"),
+        // Worth stating outright: it is the single most common reason a divert
+        // rule does not fire, and it looks like nothing at all in the output.
+        None => println!("  rate    no sample (rules matching on rate cannot fire)"),
+    }
+    println!();
+
+    match filterframe_common::plan::classify(&cfg.tier_rules, &m) {
+        Some(rule) => {
+            println!(
+                "Matched the rule on line {}: {}",
+                rule.line,
+                match rule.tier {
+                    Some(t) => format!("tier {}", t.as_str()),
+                    None => "explicitly refused (tier-rule none)".to_string(),
+                }
+            );
+            for fact in &rule.facts {
+                println!("  because {fact:?}");
+            }
+        }
+        None => {
+            println!("No rule matched. The mitigation would be reported as unhandled.");
+            return;
+        }
+    }
+
+    let plan = filterframe_common::plan::desired_state(cfg, std::slice::from_ref(&m));
+    println!();
+    if plan.engagements.is_empty() {
+        println!("Resulting engagements: none.");
+        for d in plan.unhandled() {
+            if let Some(u) = &d.unhandled {
+                println!("  not actionable here: {u:?}");
+            }
+        }
+    } else {
+        println!("Resulting engagements:");
+        for e in &plan.engagements {
+            println!("  {} {}", e.tier.as_str(), e.prefix);
+        }
     }
 }
 
@@ -166,6 +303,48 @@ fn main() -> ExitCode {
                     ExitCode::from(EXIT_STARTUP_ERROR)
                 }
             }
+        }
+
+        Command::Status { json, .. } => {
+            let cfg = match Config::from_file(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(EXIT_STARTUP_ERROR);
+                }
+            };
+            let snap = status::read(&cfg.global.state_dir);
+            if json {
+                match &snap {
+                    Some(s) => println!(
+                        "{}",
+                        serde_json::to_string_pretty(s).expect("the snapshot always serialises")
+                    ),
+                    None => println!("null"),
+                }
+            } else {
+                print!("{}", status::render(&cfg.global.state_dir, snap.as_ref()));
+            }
+            ExitCode::from(EXIT_OK)
+        }
+
+        Command::Explain {
+            victim,
+            action,
+            vector,
+            age,
+            bps,
+            ..
+        } => {
+            let cfg = match Config::from_file(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(EXIT_STARTUP_ERROR);
+                }
+            };
+            explain(&cfg, victim, &action, &vector, age, bps);
+            ExitCode::from(EXIT_OK)
         }
 
         Command::Check { .. } => match Config::from_file(&path) {

@@ -43,6 +43,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use filterframe_common::config::PolicySourceConfig;
 use filterframe_common::mitigation::{Mitigation, MitigationView, StaleReason};
 
+use rates::RateEnricher;
 use wire::{MitigationsPage, SkewSecs};
 
 /// Statuses filterframe asks for.
@@ -105,6 +106,8 @@ pub struct HttpPolicySource {
     /// Whether a non-empty result has ever been seen. Before that, an empty
     /// list is simply the truth and needs no confirming.
     seen_non_empty: bool,
+    /// Fills in per-victim attack rates, within a budget.
+    rates: RateEnricher,
 }
 
 impl HttpPolicySource {
@@ -119,9 +122,11 @@ impl HttpPolicySource {
             .build()
             .map_err(|e| BuildError::Http(e.to_string()))?;
 
+        let base = cfg.url.trim_end_matches('/').to_string();
         Ok(Self {
+            rates: RateEnricher::new(http.clone(), base.clone(), token.clone()),
             http,
-            base: cfg.url.trim_end_matches('/').to_string(),
+            base,
             token,
             skew: 0,
             last_fresh_at: None,
@@ -133,6 +138,11 @@ impl HttpPolicySource {
     /// The engine's clock offset as last measured, for the metric.
     pub fn skew_secs(&self) -> SkewSecs {
         self.skew
+    }
+
+    /// Rate lookups spent on the most recent poll, for the metric.
+    pub fn rate_lookups(&self) -> usize {
+        self.rates.last_spent()
     }
 
     fn stale(&self, why: StaleReason) -> MitigationView {
@@ -293,7 +303,14 @@ impl PolicySource for HttpPolicySource {
             self.seen_non_empty = true;
         }
 
-        self.last_fresh_at = Some(Instant::now());
+        // Rates are an *enrichment*, attached after the set is known to be
+        // good. A failure here is silent by design: a victim without a sample
+        // simply does not satisfy rate rules, where taking the whole view stale
+        // over an auxiliary lookup would trade a better decision for none.
+        let now = Instant::now();
+        self.rates.enrich(&mut collected, now, self.skew).await;
+
+        self.last_fresh_at = Some(now);
         MitigationView::Fresh(collected)
     }
 }

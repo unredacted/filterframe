@@ -97,6 +97,15 @@ where
         &self.config
     }
 
+    /// Everything the speaker currently holds, for `status` and the metrics.
+    ///
+    /// Read from the speaker rather than from the modules: what is actually
+    /// announced is the thing an operator needs, and the two can legitimately
+    /// differ for a tick while convergence catches up.
+    pub async fn engagements(&self) -> Vec<PathKey> {
+        self.speaker.list_originated().await.unwrap_or_default()
+    }
+
     /// What every module wants remembered across a restart.
     pub fn journal(&self) -> std::collections::BTreeMap<String, String> {
         self.modules

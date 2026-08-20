@@ -39,8 +39,10 @@ use signal_hook::iterator::Signals;
 
 use crate::atomic;
 use crate::logging;
+use crate::metrics::Metrics;
 use crate::presence;
 use crate::reconcile::{Reconciler, tick_log_line};
+use crate::status;
 
 /// How often the loop looks for a signal.
 ///
@@ -244,6 +246,10 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
 
     let mut next_tick = std::time::Instant::now();
     let mut last_journal: std::collections::BTreeMap<String, String> = recovered;
+    let started = std::time::Instant::now();
+    let mut metrics = Metrics::new(current.global.mode == Mode::Observe, started);
+    let mut next_metrics = started;
+    let mut last_fresh_unix: Option<u64> = None;
 
     loop {
         for signal in signals.pending() {
@@ -253,6 +259,13 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
                         "termination requested; announcements are left in place \
                          (use `filterframe drain` to withdraw them)"
                     );
+                    // One last write, so a scrape or a `status` after shutdown
+                    // reads the final numbers rather than whatever was there a
+                    // quarter of a minute ago.
+                    if let Some(path) = &current.global.metrics_textfile {
+                        let _ =
+                            metrics.write(path, &current.global.node_id, std::time::Instant::now());
+                    }
                     return Ok(Termination::Requested);
                 }
                 SIGHUP => {
@@ -294,6 +307,32 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
             if let Some(line) = tick_log_line(&outcome) {
                 tracing::info!("{line}");
             }
+
+            let engagements = runtime.block_on(reconciler.engagements());
+            metrics.record(&outcome, engagements.len(), now);
+            if outcome.fresh {
+                last_fresh_unix = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                );
+            }
+
+            // Published every tick so `filterframe status` works with no daemon
+            // running — which is exactly when an operator reaches for it.
+            let snap = status::snapshot_from(
+                reconciler.config(),
+                &outcome,
+                &engagements
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                last_fresh_unix,
+            );
+            if let Err(e) = status::write(&state_dir, &snap) {
+                tracing::warn!(error = %e, "cannot write the status snapshot");
+            }
             // The journal is rewritten only when a module's intent actually
             // changed. At a two-second tick, writing unconditionally would be
             // forty-three thousand fsyncs a day to record nothing.
@@ -309,6 +348,19 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
             // Scheduled from the end of the tick, not the start, so a slow tick
             // does not immediately trigger the next one and pile up.
             next_tick = std::time::Instant::now() + reconciler.config().global.tick_interval;
+        }
+
+        // Metrics on their own cadence, matched to a scrape interval rather
+        // than to the tick: writing four times as often would be four times the
+        // fsyncs for data nobody reads in between.
+        let now = std::time::Instant::now();
+        if now >= next_metrics
+            && let Some(path) = &current.global.metrics_textfile
+        {
+            if let Err(e) = metrics.write(path, &current.global.node_id, now) {
+                tracing::warn!(error = %e, "cannot write the metrics textfile");
+            }
+            next_metrics = now + crate::metrics::WRITE_INTERVAL;
         }
 
         std::thread::sleep(SIGNAL_POLL);
