@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # Pinned to match rust-toolchain.toml. Both move together, in one PR.
+  RUST_STABLE: "1.97.1"
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Installed with rustup directly rather than via a third-party action, so
+      # the toolchain version is visible in this file and not in someone else's.
+      - name: Install Rust ${{ env.RUST_STABLE }}
+        run: |
+          rustup toolchain install "$RUST_STABLE" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_STABLE"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace
+
+  cross-build:
+    name: cross-build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-unknown-linux-musl
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-gnu
+          - x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust ${{ env.RUST_STABLE }}
+        run: |
+          rustup toolchain install "$RUST_STABLE" --profile minimal --component clippy
+          rustup default "$RUST_STABLE"
+          rustup target add "${{ matrix.target }}"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cross-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - run: cargo install cross --locked --version 0.2.5
+
+      # Per-triple clippy over --all-targets BEFORE the build. `cross build`
+      # covers lib and bins only, and the host clippy run above sees exactly one
+      # triple — so without this, a test that fails to compile on aarch64, or a
+      # cfg-gated path only reachable on musl, ships green.
+      - run: cargo clippy --workspace --all-targets --all-features --target "${{ matrix.target }}" -- -D warnings
+
+      - run: cross build --workspace --release --target "${{ matrix.target }}"

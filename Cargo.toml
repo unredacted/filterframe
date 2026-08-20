@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/common",
+    "crates/cli",
+]
+# Nothing is excluded. packetframe excludes its BPF crates because they need a
+# pinned nightly and a bpfel target; filterframe has no such crate, so the
+# workspace is the whole tree and `cargo test --workspace` genuinely covers it.
+exclude = []
+
+[workspace.package]
+version = "0.0.1"
+# Edition 2024, against packetframe's 2021. packetframe's edition is held back
+# by aya-ebpf's nightly floor, which filterframe does not have. What it buys
+# here: `unsafe_op_in_unsafe_fn` is a hard error (this daemon calls libc for
+# signal handling and pidfile identity), and let-chains collapse the nested
+# `if let` ladders a hand-written config parser is mostly made of.
+edition = "2024"
+# MSRV, deliberately behind the rust-toolchain.toml pin so a contributor a few
+# releases back still builds. Edition 2024 sets a hard floor of 1.85 and
+# let-chains raise it to 1.88; 1.90 is the first round number above both. CI
+# always builds with the pinned stable.
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/unredacted/filterframe"
+
+[workspace.dependencies]
+filterframe-common = { path = "crates/common" }
+
+# Errors are scoped thiserror enums at each boundary, and their variants exist
+# to drive a decision — an exit code, a refusal, a retry-or-not. Internal
+# helpers return Result<T, String>.
+#
+# `anyhow` is deliberately absent. packetframe declares it in four manifests
+# and uses it in zero .rs files; carrying that forward would just reproduce the
+# drift.
+thiserror = "2.0.20"
+
+clap = { version = "4.6.6", features = ["derive"] }
+
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+
+# Prefix type across the whole tree, not just a config detail. packetframe
+# hand-rolled its own because BPF LPM maps needed a specific in-memory repr;
+# filterframe has no such constraint, and the same values travel through NLRI
+# encoding, the state journal's serde, and metrics labels. One type for all of
+# that beats a config type plus conversions.
+ipnet = { version = "2.12.1", features = ["serde"] }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+
+# Signal handling and pidfile identity. Linux-only in practice; declared here
+# so the cfg-gated deps in crates/cli inherit one version.
+libc = "0.2"
+signal-hook = "0.4"
+
+# Dependencies land with the slice that needs them rather than up front, so
+# that `cargo tree` always reflects what the binary actually does:
+#   tokio, tokio-util, reqwest, backon  -> the prefixd client and the BGP runtime
+#   tonic, tonic-prost, prost           -> the GoBGP backend
+#   netgauze-bgp-speaker, -bgp-pkt      -> the embedded speaker
+#   governor                            -> per-peer UPDATE pacing
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

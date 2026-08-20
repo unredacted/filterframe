@@ -1,0 +1,12 @@
+/target
+/Cargo.lock.bak
+**/*.rs.bk
+
+# Working documents that are not part of the distributed source.
+/SPEC.md
+/plans/
+.claude/
+
+# Never commit a bearer token, however it got here.
+*.token
+/conf/*.token

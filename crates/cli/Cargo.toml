@@ -1,0 +1,29 @@
+[package]
+name = "filterframe-cli"
+description = "The filterframe daemon and operator CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "filterframe"
+path = "src/main.rs"
+
+[dependencies]
+filterframe-common.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+signal-hook.workspace = true
+
+[features]
+# The two mitigation tiers are optional crates the CLI is the only thing aware
+# of, mirroring how packetframe gates fast-path and probe. Neither exists yet;
+# the block is here so the shape is established before there is anything to
+# forget to gate.
+default = []

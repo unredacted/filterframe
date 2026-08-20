@@ -1,0 +1,6 @@
+# Pinned exactly rather than "stable", so a toolchain release never changes
+# what CI compiled versus what a contributor compiled. The MSRV in
+# Cargo.toml (rust-version) is deliberately lower — see the comment there.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
