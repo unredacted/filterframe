@@ -44,6 +44,18 @@ pub enum Refusal {
     /// The engagement has been held longer than the module's ceiling without
     /// being re-confirmed.
     Expired { held_secs: u64, ceiling_secs: u64 },
+    /// The prefix is not one this node is contracted to divert.
+    ///
+    /// Diverting a prefix the scrubbing contract does not cover leaves it
+    /// attracting nothing while transit is suppressed — a black hole built by
+    /// hand.
+    NotDivertible(String),
+    /// The path scrubbed traffic returns over is not usable.
+    ///
+    /// Not a failure: the demand stays, and the diversion proceeds once the
+    /// path recovers. The fast tier picks it up meanwhile, because "we cannot
+    /// divert" must never mean "we do nothing".
+    ReturnPathDown,
 }
 
 impl Refusal {
@@ -54,6 +66,34 @@ impl Refusal {
             Self::Protected(_) => "protected",
             Self::AtCapacity { .. } => "at-capacity",
             Self::Expired { .. } => "expired",
+            Self::NotDivertible(_) => "not-divertible",
+            Self::ReturnPathDown => "return-path-down",
+        }
+    }
+
+    /// A sentence fit to put in front of an operator, not just a label.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::PrefixTooShort { got, floor } => format!(
+                "prefix is /{got}, and this module will not act on anything shorter than /{floor}"
+            ),
+            Self::Protected(n) => format!("matches the never-blackhole entry {n}"),
+            Self::AtCapacity { cap } => {
+                format!("already holding the maximum of {cap} engagements")
+            }
+            Self::Expired {
+                held_secs,
+                ceiling_secs,
+            } => format!(
+                "unconfirmed for {held_secs}s, past the {ceiling_secs}s ceiling"
+            ),
+            Self::NotDivertible(p) => {
+                format!("{p} is not listed as a divertible-prefix")
+            }
+            Self::ReturnPathDown => {
+                "the return path is not usable, so diversion is blocked (the fast tier still applies)"
+                    .into()
+            }
         }
     }
 }
@@ -277,8 +317,36 @@ mod tests {
                 held_secs: 1,
                 ceiling_secs: 2,
             },
+            Refusal::NotDivertible("198.51.100.0/24".into()),
+            Refusal::ReturnPathDown,
         ];
         let labels: BTreeSet<_> = all.iter().map(|r| r.label()).collect();
         assert_eq!(labels.len(), all.len(), "labels must be distinct");
+    }
+
+    /// A label is for a metric; an operator reading `status` needs a sentence.
+    #[test]
+    fn every_refusal_explains_itself() {
+        let all = [
+            Refusal::PrefixTooShort { got: 24, floor: 32 },
+            Refusal::Protected("198.51.100.1/32".into()),
+            Refusal::AtCapacity { cap: 64 },
+            Refusal::Expired {
+                held_secs: 1,
+                ceiling_secs: 2,
+            },
+            Refusal::NotDivertible("198.51.100.0/24".into()),
+            Refusal::ReturnPathDown,
+        ];
+        for r in &all {
+            let d = r.describe();
+            assert!(d.len() > 20, "{r:?} explains itself too tersely: {d}");
+        }
+        // The detail an operator needs must survive into the sentence.
+        assert!(
+            Refusal::Protected("198.51.100.1/32".into())
+                .describe()
+                .contains("198.51.100.1/32")
+        );
     }
 }

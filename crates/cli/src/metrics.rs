@@ -81,7 +81,7 @@ impl Metrics {
         self.failed_total += outcome.failed as u64;
         self.engagements = engagements;
 
-        for (_, label) in &outcome.refused {
+        for (_, label, _) in &outcome.refused {
             match self.refused_total.iter_mut().find(|(l, _)| l == label) {
                 Some((_, n)) => *n += 1,
                 None => self.refused_total.push(((*label).to_string(), 1)),
@@ -384,6 +384,7 @@ mod tests {
                     tier: filterframe_common::config::Tier::Rtbh,
                 },
                 "prefix-too-short",
+                "too short".into(),
             ),
             (
                 filterframe_common::bgp::PathKey {
@@ -391,6 +392,7 @@ mod tests {
                     tier: filterframe_common::config::Tier::Rtbh,
                 },
                 "protected",
+                "on the never-blackhole list".into(),
             ),
         ];
         m.record(&o, 0, now);

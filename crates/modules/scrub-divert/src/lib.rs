@@ -441,7 +441,7 @@ impl TierModule for ScrubDivertModule {
                         prefix: *prefix,
                         tier: Tier::Divert,
                     },
-                    Refusal::Protected(format!("{prefix} is not a divertible-prefix")),
+                    Refusal::NotDivertible(prefix.to_string()),
                 ));
                 continue;
             }
@@ -454,7 +454,7 @@ impl TierModule for ScrubDivertModule {
                         prefix: *prefix,
                         tier: Tier::Divert,
                     },
-                    Refusal::Protected("return path is down".into()),
+                    Refusal::ReturnPathDown,
                 ));
                 continue;
             }

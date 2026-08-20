@@ -46,9 +46,10 @@ pub struct TickOutcome {
     pub originated: usize,
     pub withdrawn: usize,
     pub unhandled: usize,
-    /// Engagements a module declined, by refusal label. Counted rather than
-    /// dropped: an operator needs to know a guard fired, and which one.
-    pub refused: Vec<(PathKey, &'static str)>,
+    /// Engagements a module declined: the path, the metric label, and a
+    /// sentence. Counted rather than dropped — an operator needs to know a
+    /// guard fired, which one, and why.
+    pub refused: Vec<(PathKey, &'static str, String)>,
     /// Engagements no longer demanded but still held while a dwell runs.
     pub dwelling: usize,
     /// Operations that failed this tick. Not errors: the next tick re-derives
@@ -166,9 +167,12 @@ where
                 let mut want = BTreeSet::new();
                 for module in &mut self.modules {
                     let refined = module.refine(&plan.engagements, now);
-                    outcome
-                        .refused
-                        .extend(refined.refused.iter().map(|(k, r)| (k.clone(), r.label())));
+                    outcome.refused.extend(
+                        refined
+                            .refused
+                            .iter()
+                            .map(|(k, r)| (k.clone(), r.label(), r.describe())),
+                    );
                     outcome.dwelling += refined.dwelling.len();
                     want.extend(refined.effective);
                 }
@@ -186,9 +190,12 @@ where
                     // No desired set is passed, because there is none. The
                     // ceiling is the only rule that can still remove anything.
                     let refined = module.hold_only(now);
-                    outcome
-                        .refused
-                        .extend(refined.refused.iter().map(|(k, r)| (k.clone(), r.label())));
+                    outcome.refused.extend(
+                        refined
+                            .refused
+                            .iter()
+                            .map(|(k, r)| (k.clone(), r.label(), r.describe())),
+                    );
                     want.extend(refined.effective);
                 }
 

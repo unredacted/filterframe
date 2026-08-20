@@ -214,7 +214,7 @@ pub fn snapshot_from(
         refused: outcome
             .refused
             .iter()
-            .map(|(k, r)| format!("{k}  {r}"))
+            .map(|(k, _, why)| format!("{k}  {why}"))
             .collect(),
     }
 }
