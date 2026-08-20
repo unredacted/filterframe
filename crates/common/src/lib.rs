@@ -10,6 +10,7 @@
 //! on this crate and never on each other, and the CLI is the only crate that
 //! knows all of them.
 
+pub mod bgp;
 pub mod config;
 pub mod mitigation;
 pub mod plan;

@@ -15,6 +15,7 @@ mod daemon;
 mod logging;
 mod plan_cmd;
 mod presence;
+mod reconcile;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

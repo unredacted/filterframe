@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/common",
+    "crates/bgp",
     "crates/policy",
     "crates/cli",
 ]
@@ -28,6 +29,7 @@ repository = "https://github.com/unredacted/filterframe"
 
 [workspace.dependencies]
 filterframe-common = { path = "crates/common" }
+filterframe-bgp = { path = "crates/bgp" }
 filterframe-policy = { path = "crates/policy" }
 
 # Errors are scoped thiserror enums at each boundary, and their variants exist

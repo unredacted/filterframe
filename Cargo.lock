@@ -282,16 +282,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "filterframe-bgp"
+version = "0.0.1"
+dependencies = [
+ "filterframe-common",
+ "ipnet",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "filterframe-cli"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "filterframe-bgp",
  "filterframe-common",
  "filterframe-policy",
  "libc",
  "serde_json",
  "signal-hook",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

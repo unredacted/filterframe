@@ -27,13 +27,17 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use filterframe_bgp::MockSpeaker;
 use filterframe_common::Config;
+use filterframe_common::config::{BgpMode, Mode};
+use filterframe_policy::HttpPolicySource;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 use signal_hook::iterator::Signals;
 
 use crate::atomic;
 use crate::logging;
 use crate::presence;
+use crate::reconcile::{Reconciler, tick_log_line};
 
 /// How often the loop looks for a signal.
 ///
@@ -148,6 +152,46 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
         );
     }
 
+    // One runtime, owned by the loop. The signal poll stays synchronous — it is
+    // the one place the daemon decides to act — and each tick is driven to
+    // completion inside it. A tick that overruns delays the next one rather
+    // than overlapping with it, because two reconcilers converging the same
+    // prefixes would fight.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| RunError::Startup(format!("cannot start the async runtime: {e}")))?;
+
+    let token = match &current.policy_source.token_file {
+        Some(path) => Some(read_token(path)?),
+        None => None,
+    };
+
+    let policy = HttpPolicySource::new(&current.policy_source, token)
+        .map_err(|e| RunError::Startup(e.to_string()))?;
+
+    // The mock is not a stand-in here: in observe mode it *is* the speaker, and
+    // running the whole loop against it is the point. Enforce mode needs a real
+    // backend, and refusing to start is better than announcing nothing while
+    // reporting success.
+    if current.global.mode == Mode::Enforce {
+        return Err(RunError::Startup(format!(
+            "`mode enforce` needs a BGP backend, and `{}` is not built yet in this version. \
+             Run in `mode observe` — the full loop runs and every decision is recorded, \
+             nothing is announced.",
+            current.bgp.mode.as_str()
+        )));
+    }
+    if current.bgp.mode == BgpMode::Gobgp {
+        tracing::info!(
+            "bgp mode is gobgp, but observe mode announces nothing, so no sidecar is contacted"
+        );
+    }
+
+    let mut reconciler = Reconciler::new(current.clone(), policy, MockSpeaker::new());
+    let mut next_tick = std::time::Instant::now();
+
     loop {
         for signal in signals.pending() {
             match signal {
@@ -167,7 +211,8 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
                                 path = %config_path.display(),
                                 "configuration reloaded"
                             );
-                            current = new;
+                            current = new.clone();
+                            reconciler.reconfigure(new);
                             write_marker(&state_dir, "OK reloaded");
                         }
                         Err(why) => {
@@ -190,10 +235,17 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
             }
         }
 
-        // The reconcile tick lands here in a later slice. Until then the loop
-        // exists to prove signal handling, reload and shutdown work, which are
-        // the parts that must already be right before anything can be
-        // announced.
+        let now = std::time::Instant::now();
+        if now >= next_tick {
+            let outcome = runtime.block_on(reconciler.tick());
+            if let Some(line) = tick_log_line(&outcome) {
+                tracing::info!("{line}");
+            }
+            // Scheduled from the end of the tick, not the start, so a slow tick
+            // does not immediately trigger the next one and pile up.
+            next_tick = std::time::Instant::now() + reconciler.config().global.tick_interval;
+        }
+
         std::thread::sleep(SIGNAL_POLL);
     }
 }
@@ -270,6 +322,44 @@ pub fn reconfigure(state_dir: &Path) -> ReconfigureOutcome {
     }
 
     ReconfigureOutcome::TimedOut
+}
+
+/// Read a bearer token, refusing one that anyone on the box can read.
+///
+/// The configuration file is installed 0644 because it is documentation; the
+/// token is not, and a token readable by every account is a token that has
+/// already leaked. Refused at startup rather than warned about, because a
+/// warning in a startup log is a warning nobody reads.
+fn read_token(path: &Path) -> Result<String, RunError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        RunError::Startup(format!("cannot read token file {}: {e}", path.display()))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o077;
+        if mode != 0 {
+            return Err(RunError::Startup(format!(
+                "{} is readable by group or others (mode {:o}); \
+                 chmod 600 it before starting",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            )));
+        }
+    }
+
+    let token = std::fs::read_to_string(path).map_err(|e| {
+        RunError::Startup(format!("cannot read token file {}: {e}", path.display()))
+    })?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(RunError::Startup(format!(
+            "{} is empty; the policy engine will reject every request",
+            path.display()
+        )));
+    }
+    Ok(token)
 }
 
 #[cfg(test)]
