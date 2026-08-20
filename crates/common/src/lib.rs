@@ -10,5 +10,9 @@
 //! on this crate and never on each other, and the CLI is the only crate that
 //! knows all of them.
 
+pub mod config;
+
+pub use config::{Config, ConfigError};
+
 /// Version of the workspace, for `--version` and the `build_info` metric.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
