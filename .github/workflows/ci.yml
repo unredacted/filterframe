@@ -34,6 +34,16 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      # A proto edited by hand, or a partial re-vendor, would otherwise ship an
+      # encoder that silently disagrees with the daemon on the other end. A
+      # field number that moved is not a compile error — it is a runtime
+      # disagreement — so this is the only thing that catches it early.
+      - name: Verify the vendored GoBGP protos
+        run: |
+          ./ci/refresh-proto-manifest.sh
+          git diff --exit-code crates/bgp/proto/SOURCE.json \
+            || { echo "::error::vendored protos do not match SOURCE.json"; exit 1; }
+
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace

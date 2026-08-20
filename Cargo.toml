@@ -86,9 +86,24 @@ reqwest = { version = "0.13.4", default-features = false, features = ["json", "q
 # future readable at the call site.
 backon = "1.6.0"
 
+# The GoBGP sidecar client. tonic 0.14 split prost codegen out into
+# `tonic-prost` and `tonic-prost-build`, so all four move together and are
+# bumped in one reviewed PR — a grouped update of three of them does not
+# compile. Optional throughout: only a build selecting the gobgp backend pays
+# for a gRPC stack.
+tonic = { version = "0.14.6", default-features = false, features = ["channel", "codegen", "transport"] }
+tonic-prost = "0.14.6"
+tonic-prost-build = "0.14.6"
+prost = "0.14.4"
+prost-types = "0.14.4"
+
+# Ships a protoc binary for the build host, so codegen needs nothing installed
+# and every cross target works. Build-time only; nothing here reaches the
+# shipped binary.
+protoc-bin-vendored = "3.1"
+
 # Dependencies land with the slice that needs them rather than up front, so
 # that `cargo tree` always reflects what the binary actually does:
-#   tonic, tonic-prost, prost      -> the GoBGP backend
 #   netgauze-bgp-speaker, -bgp-pkt -> the embedded speaker
 #   governor                       -> per-peer UPDATE pacing
 

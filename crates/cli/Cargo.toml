@@ -38,11 +38,11 @@ signal-hook.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [features]
-# The two mitigation tiers are optional crates the CLI is the only thing aware
-# of, mirroring how packetframe gates fast-path and probe. Neither exists yet;
-# the block is here so the shape is established before there is anything to
-# forget to gate.
 default = []
+# Forwarded so a deployment can drop the gRPC stack entirely. The mock backend
+# is never optional: `mode observe` runs the whole daemon against it, and so
+# does every test.
+bgp-gobgp = ["filterframe-bgp/gobgp"]
 
 # Debian packaging. The .deb is the primary deliverable; tarballs exist for
 # hosts that are not Debian-family. Built by `make deb`, and verified on every

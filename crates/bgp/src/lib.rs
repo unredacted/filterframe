@@ -9,6 +9,10 @@
 //! entire daemon against it in production, which is how filterframe is expected
 //! to land on a node for the first time. It has to be as correct as the others.
 
+#[cfg(feature = "gobgp")]
+pub mod gobgp;
 pub mod mock;
 
+#[cfg(feature = "gobgp")]
+pub use gobgp::GoBgpSpeaker;
 pub use mock::MockSpeaker;
