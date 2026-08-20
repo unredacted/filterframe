@@ -53,15 +53,25 @@ impl Stub {
                     let mut buf = vec![0u8; 4096];
                     let read = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..read]).to_string();
-                    if let Some(line) = req.lines().next() {
-                        seen.lock().await.push(line.to_string());
-                    }
-                    let idx = { seen.lock().await.len().saturating_sub(1) };
-                    let (status, body) = responses
-                        .get(idx)
-                        .or_else(|| responses.last())
-                        .cloned()
-                        .unwrap_or((200, "{}".into()));
+                    let line = req.lines().next().unwrap_or_default().to_string();
+
+                    // Rate enrichment queries the per-IP history endpoint after
+                    // a successful poll. Those are auxiliary: they must not
+                    // consume a scripted response, or every test that scripts a
+                    // sequence of pages would silently drift by however many
+                    // victims happened to be in the last one.
+                    let is_history = line.contains("/v1/ip/");
+                    let (status, body) = if is_history {
+                        (200u16, r#"{"events":[]}"#.to_string())
+                    } else {
+                        seen.lock().await.push(line.clone());
+                        let idx = { seen.lock().await.len().saturating_sub(1) };
+                        responses
+                            .get(idx)
+                            .or_else(|| responses.last())
+                            .cloned()
+                            .unwrap_or((200, "{}".into()))
+                    };
                     let resp = format!(
                         "HTTP/1.1 {status} OK\r\n\
                          Content-Type: application/json\r\n\
@@ -73,7 +83,9 @@ impl Stub {
                     let _ = sock.flush().await;
                 });
                 n += 1;
-                if n > 64 {
+                // Generous, because enrichment adds a connection per victim on
+                // top of the scripted pages.
+                if n > 256 {
                     return;
                 }
             }
