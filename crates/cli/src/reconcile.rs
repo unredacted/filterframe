@@ -97,6 +97,34 @@ where
         &self.config
     }
 
+    /// What every module wants remembered across a restart.
+    pub fn journal(&self) -> std::collections::BTreeMap<String, String> {
+        self.modules
+            .iter()
+            .filter_map(|m| {
+                m.journal()
+                    .map(|blob| (m.tier().as_str().to_string(), blob))
+            })
+            .collect()
+    }
+
+    /// Hand each module back its own journal.
+    ///
+    /// Runs before the first tick, so recovery has decided which way each
+    /// sequence was going before anything is converged. Without it the
+    /// reconciler would see paths no module claims and withdraw them.
+    pub fn restore_journal(
+        &mut self,
+        blobs: &std::collections::BTreeMap<String, String>,
+        now: Instant,
+    ) {
+        for module in &mut self.modules {
+            if let Some(blob) = blobs.get(module.tier().as_str()) {
+                module.restore_journal(blob, now);
+            }
+        }
+    }
+
     /// Run one full step.
     pub async fn tick(&mut self, now: Instant) -> TickOutcome {
         self.adopt_once(now).await;

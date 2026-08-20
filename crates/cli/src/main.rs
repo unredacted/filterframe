@@ -12,6 +12,7 @@
 
 mod atomic;
 mod daemon;
+mod journal;
 mod logging;
 mod plan_cmd;
 mod presence;

@@ -301,7 +301,10 @@ dependencies = [
  "filterframe-common",
  "filterframe-policy",
  "filterframe-rtbh",
+ "filterframe-scrub-divert",
+ "ipnet",
  "libc",
+ "serde",
  "serde_json",
  "signal-hook",
  "thiserror",
@@ -340,6 +343,17 @@ version = "0.0.1"
 dependencies = [
  "filterframe-common",
  "ipnet",
+ "tracing",
+]
+
+[[package]]
+name = "filterframe-scrub-divert"
+version = "0.0.1"
+dependencies = [
+ "filterframe-common",
+ "ipnet",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

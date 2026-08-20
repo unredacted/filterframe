@@ -33,6 +33,7 @@ use filterframe_common::config::{BgpMode, Mode};
 use filterframe_common::module::TierModule;
 use filterframe_policy::HttpPolicySource;
 use filterframe_rtbh::RtbhModule;
+use filterframe_scrub_divert::ScrubDivertModule;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 use signal_hook::iterator::Signals;
 
@@ -203,6 +204,12 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
                     .map_err(|e| RunError::Startup(format!("module rtbh: {e}")))?;
                 modules.push(Box::new(m));
             }
+            "scrub-divert" => {
+                let mut m = ScrubDivertModule::new();
+                m.configure(section)
+                    .map_err(|e| RunError::Startup(format!("module scrub-divert: {e}")))?;
+                modules.push(Box::new(m));
+            }
             other => {
                 return Err(RunError::Startup(format!(
                     "line {}: no module named `{}` is built into this binary",
@@ -221,7 +228,22 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
     }
 
     let mut reconciler = Reconciler::new(current.clone(), policy, MockSpeaker::new(), modules);
+
+    // Recovery before convergence. The journal says which way each sequence was
+    // going when the last process died — the one thing that cannot be
+    // re-derived from the world — and every module must have that back before
+    // anything is compared or withdrawn.
+    let recovered = crate::journal::read(&state_dir);
+    if !recovered.is_empty() {
+        tracing::info!(
+            modules = recovered.len(),
+            "resuming from a journal left by a previous run"
+        );
+        reconciler.restore_journal(&recovered, std::time::Instant::now());
+    }
+
     let mut next_tick = std::time::Instant::now();
+    let mut last_journal: std::collections::BTreeMap<String, String> = recovered;
 
     loop {
         for signal in signals.pending() {
@@ -272,6 +294,18 @@ pub fn run(config: Config, config_path: PathBuf) -> Result<Termination, RunError
             if let Some(line) = tick_log_line(&outcome) {
                 tracing::info!("{line}");
             }
+            // The journal is rewritten only when a module's intent actually
+            // changed. At a two-second tick, writing unconditionally would be
+            // forty-three thousand fsyncs a day to record nothing.
+            let snapshot = reconciler.journal();
+            if snapshot != last_journal {
+                if let Err(e) = crate::journal::write(&state_dir, snapshot.clone()) {
+                    tracing::error!(error = %e, "cannot write the journal; a restart may resume in the wrong direction");
+                } else {
+                    last_journal = snapshot;
+                }
+            }
+
             // Scheduled from the end of the tick, not the start, so a slow tick
             // does not immediately trigger the next one and pile up.
             next_tick = std::time::Instant::now() + reconciler.config().global.tick_interval;

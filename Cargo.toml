@@ -5,6 +5,7 @@ members = [
     "crates/bgp",
     "crates/policy",
     "crates/modules/rtbh",
+    "crates/modules/scrub-divert",
     "crates/cli",
 ]
 # Nothing is excluded. packetframe excludes its BPF crates because they need a
@@ -33,6 +34,7 @@ filterframe-common = { path = "crates/common" }
 filterframe-bgp = { path = "crates/bgp" }
 filterframe-policy = { path = "crates/policy" }
 filterframe-rtbh = { path = "crates/modules/rtbh" }
+filterframe-scrub-divert = { path = "crates/modules/scrub-divert" }
 
 # Errors are scoped thiserror enums at each boundary, and their variants exist
 # to drive a decision — an exit code, a refusal, a retry-or-not. Internal

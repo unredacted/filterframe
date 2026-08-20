@@ -109,6 +109,29 @@ pub trait TierModule: Send {
     /// dark forever.
     fn hold_only(&mut self, now: Instant) -> TierOutcome;
 
+    /// Serialise whatever this module must remember across a restart.
+    ///
+    /// An opaque string: `common` does not know or care about the format, so a
+    /// module can change how it persists without touching anything shared.
+    /// Most modules return `None` — almost nothing needs persisting, because
+    /// desired state is recomputed every tick and actual state is read back
+    /// from the speaker.
+    ///
+    /// The exception is *which direction a sequence was moving* when the
+    /// process died. A prefix announced two ways is simultaneously "engaging,
+    /// step one done" and "tearing down, step one done", and no amount of
+    /// reading the world distinguishes them.
+    fn journal(&self) -> Option<String> {
+        None
+    }
+
+    /// Resume from a journal this module wrote.
+    ///
+    /// The journal records intent, not truth. An implementation must resolve
+    /// toward the safer continuation rather than assuming the world matches,
+    /// and must restart every clock from `now`.
+    fn restore_journal(&mut self, _blob: &str, _now: Instant) {}
+
     /// Decide what to hold, given what the planner wants and the current
     /// monotonic time.
     ///
