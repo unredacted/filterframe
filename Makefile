@@ -1,7 +1,7 @@
 CARGO ?= cargo
 TARGETS := aarch64-unknown-linux-musl x86_64-unknown-linux-musl aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
 
-.PHONY: help build release release-all test lint fmt clean
+.PHONY: help build release release-all test lint fmt clean deb
 
 help:
 	@echo "filterframe — make targets"
@@ -13,6 +13,7 @@ help:
 	@echo "  lint         fmt --check, then clippy with warnings denied"
 	@echo "  fmt          rewrite sources with rustfmt"
 	@echo "  clean        remove target/"
+	@echo "  deb          build a .deb for the host architecture"
 
 build:
 	$(CARGO) build --workspace
@@ -38,3 +39,13 @@ fmt:
 
 clean:
 	$(CARGO) clean
+
+# cargo-deb reads [package.metadata.deb] in crates/cli/Cargo.toml. The
+# binary must already exist, hence the release dependency and --no-build:
+# letting cargo-deb drive the build would bypass the workspace profile.
+#
+# SOURCE_DATE_EPOCH comes from the HEAD commit so that building the same
+# tree twice produces byte-identical packages.
+deb: release
+	SOURCE_DATE_EPOCH=$$(git log -1 --pretty=%ct HEAD) \
+		cargo deb -p filterframe-cli --no-build --no-strip

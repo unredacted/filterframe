@@ -1,0 +1,59 @@
+[Unit]
+Description=filterframe DDoS mitigation control plane
+Documentation=https://github.com/unredacted/filterframe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/filterframe run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+# State lives here: the divert journal, the pidfile, and the reconfigure ack
+# marker. 0750 because the journal records which prefixes are under mitigation,
+# which is not something every account on the box needs to read.
+StateDirectory=filterframe
+StateDirectoryMode=0750
+RuntimeDirectory=filterframe
+
+# An in-flight divert sequence must be allowed to reach a safe journal state
+# before it is killed. KillMode=mixed sends SIGTERM to the main process only,
+# and 30s is well above the worst-case single step.
+KillMode=mixed
+TimeoutStopSec=30
+SyslogIdentifier=filterframe
+
+# filterframe holds BGP sessions and reads sysfs. It needs no privilege for
+# either, and the empty capability set below is what makes the additive-only
+# invariant enforceable rather than merely intended: a daemon with no
+# CAP_NET_ADMIN cannot install a route, rewrite a firewall rule, or take an
+# interface down, however badly it is compromised or however wrong its inputs.
+#
+# Do not add capabilities here. If a future feature appears to need them, ship
+# it as a separate opt-in drop-in so that deployments which do not use it keep
+# the guarantee.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

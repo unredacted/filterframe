@@ -75,3 +75,92 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --target "${{ matrix.target }}" -- -D warnings
 
       - run: cross build --workspace --release --target "${{ matrix.target }}"
+
+  package:
+    name: package ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - target: aarch64-unknown-linux-gnu
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust ${{ env.RUST_STABLE }}
+        run: |
+          rustup toolchain install "$RUST_STABLE" --profile minimal
+          rustup default "$RUST_STABLE"
+          rustup target add "${{ matrix.target }}"
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-pkg-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - run: cargo install cross --locked --version 0.2.5
+      - run: cargo install cargo-deb --locked --version 2.7.0
+
+      # Reproducible: the timestamp comes from the commit, not from the clock.
+      - name: Build release
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct HEAD) \
+            cross build --workspace --release --target "${{ matrix.target }}"
+
+      # Every pull request produces an installable artifact an operator can drop
+      # on a staging node. The version carries the short SHA so a test package is
+      # never mistaken for a release, and sorts below the release it precedes.
+      - name: Build .deb
+        id: deb
+        run: |
+          VERSION="$(cat VERSION)~git$(git rev-parse --short HEAD)"
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct HEAD) \
+            cargo deb -p filterframe-cli \
+              --target "${{ matrix.target }}" \
+              --no-build --no-strip \
+              --deb-version "$VERSION"
+          echo "path=$(ls target/${{ matrix.target }}/debian/*.deb)" >> "$GITHUB_OUTPUT"
+
+      # The point of building packages on every PR rather than only at release:
+      # packaging breakage is caught by the change that caused it. Installing in
+      # a clean container is what makes this a test and not just an artifact.
+      - name: Verify the package installs
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w debian:trixie-slim bash -euxo pipefail -c '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends systemd >/dev/null
+
+            dpkg -i "${{ steps.deb.outputs.path }}"
+
+            # The unit must be valid to systemd itself, not merely present.
+            # `systemd-analyze verify` exits non-zero on a malformed unit and on
+            # an ExecStart that does not exist.
+            systemd-analyze verify /lib/systemd/system/filterframe.service
+
+            # Installed disabled and stopped, deliberately.
+            ! systemctl is-enabled filterframe 2>/dev/null
+
+            test -f /etc/filterframe/example.conf
+            test -x /usr/bin/filterframe
+
+            # Argument parsing works with no configuration present.
+            filterframe --version
+            filterframe version
+            filterframe --help >/dev/null
+
+            dpkg -r filterframe
+          '
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: filterframe-${{ matrix.arch }}-deb
+          path: target/${{ matrix.target }}/debian/*.deb
+          retention-days: 14
+          if-no-files-found: error

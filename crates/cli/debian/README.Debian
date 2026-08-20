@@ -1,0 +1,31 @@
+filterframe on Debian and Ubuntu
+================================
+
+The package installs disabled and stopped. filterframe cannot do anything
+useful until an operator supplies a configuration naming its BGP peers and the
+policy engine to poll, so starting it automatically would only produce a noisy
+first-boot failure.
+
+To bring it up:
+
+  1. cp /etc/filterframe/example.conf /etc/filterframe/filterframe.conf
+  2. edit it — every directive is documented in place
+  3. filterframe preflight     # validates config and probes the environment
+  4. systemctl enable --now filterframe
+
+filterframe starts in observe mode by default. It runs the whole loop and
+computes every decision without announcing anything. Read `filterframe status`
+until the decisions match what you expect, then set `mode enforce` and restart.
+
+Running the GoBGP backend
+-------------------------
+
+The default unit deliberately does not depend on gobgp.service, because
+deployments using the embedded speaker do not run it. If you set `bgp mode
+gobgp`, add a drop-in:
+
+  systemctl edit filterframe
+
+  [Unit]
+  After=gobgp.service
+  Wants=gobgp.service

@@ -60,11 +60,28 @@ they compose because the policy engine announces nothing itself.
 
 ## Install
 
-Not yet published. Build from source:
+No release has been cut yet. Every pull request builds an installable `.deb` as
+a CI artifact, and `make deb` builds one locally.
 
 ```
-make release
+sudo dpkg -i filterframe_*_amd64.deb
 ```
+
+The package installs **disabled and stopped**. filterframe needs an
+operator-supplied peer list and a policy-engine token before it can do anything,
+so auto-starting would only produce a first-boot failure everyone learns to
+ignore. Copy `/etc/filterframe/example.conf` to `filterframe.conf`, edit it, run
+`filterframe preflight`, then enable the unit.
+
+It starts in **observe mode**: the whole loop runs and every decision is
+computed, and nothing is announced. Read `filterframe status` until the
+decisions match what you expect before switching to `enforce`.
+
+The unit ships with an **empty capability set**. filterframe needs no privilege
+to hold BGP sessions and read sysfs, and that emptiness is what makes the
+additive-only rule enforceable rather than merely intended — a daemon without
+`CAP_NET_ADMIN` cannot install a route or rewrite a firewall rule however wrong
+its inputs are.
 
 ## Development
 

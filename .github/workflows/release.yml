@@ -1,0 +1,128 @@
+name: Release
+
+# Releases are the same build path as CI's `package` job with publishing
+# appended — never a separate, less-exercised one. `dry_run` runs the whole
+# matrix and skips publishing, so a release can be rehearsed before the tag
+# exists.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build every artifact but do not publish"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  RUST_STABLE: "1.97.1"
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu,   arch: amd64, deb: true }
+          - { target: aarch64-unknown-linux-gnu,  arch: arm64, deb: true }
+          - { target: x86_64-unknown-linux-musl,  arch: amd64, deb: false }
+          - { target: aarch64-unknown-linux-musl, arch: arm64, deb: false }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust ${{ env.RUST_STABLE }}
+        run: |
+          rustup toolchain install "$RUST_STABLE" --profile minimal
+          rustup default "$RUST_STABLE"
+          rustup target add "${{ matrix.target }}"
+
+      - run: cargo install cross --locked --version 0.2.5
+      - name: Install cargo-deb
+        if: matrix.deb
+        run: cargo install cargo-deb --locked --version 2.7.0
+
+      - name: Build
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct HEAD) \
+            cross build --workspace --release --target "${{ matrix.target }}"
+
+      # Tarball carries what an operator needs to run it off a non-Debian host:
+      # the binary, the annotated reference config, the licence, and the docs.
+      - name: Stage tarball
+        run: |
+          VERSION="$(cat VERSION)"
+          STAGE="filterframe-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/$STAGE"
+          cp "target/${{ matrix.target }}/release/filterframe" "dist/$STAGE/"
+          cp conf/example.conf LICENSE README.md VERSION "dist/$STAGE/"
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
+              --mtime="@$(git log -1 --pretty=%ct HEAD)" \
+              -czf "dist/$STAGE.tar.gz" "$STAGE"
+          rm -rf "dist/$STAGE"
+          ( cd dist && sha256sum "$STAGE.tar.gz" > "$STAGE.tar.gz.sha256" )
+
+      - name: Build .deb
+        if: matrix.deb
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct HEAD) \
+            cargo deb -p filterframe-cli --target "${{ matrix.target }}" \
+              --no-build --no-strip
+          cp target/${{ matrix.target }}/debian/*.deb dist/
+          ( cd dist && for f in *.deb; do sha256sum "$f" > "$f.sha256"; done )
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: staging
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          find staging -type f -exec cp {} dist/ \;
+          # One SHA256SUMS covering everything, rather than making a verifier
+          # fetch a per-file .sha256 for each artifact they downloaded.
+          ( cd dist && cat *.sha256 | sort -k2 > SHA256SUMS && rm -f *.sha256 )
+          ls -la dist
+
+      # Signing is optional so that a fork without the secret still produces a
+      # complete, verifiable release rather than failing at the last step.
+      - name: Sign SHA256SUMS
+        if: env.GPG_PRIVATE_KEY != ''
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --yes --detach-sign --armor dist/SHA256SUMS
+
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          # A tag carrying a hyphen is a pre-release by construction: v0.1.0-rc1.
+          PRERELEASE=""
+          case "$TAG" in *-*) PRERELEASE="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --generate-notes $PRERELEASE
+
+      - name: Dry run summary
+        if: inputs.dry_run == true
+        run: |
+          echo "Dry run — the following would have been published:" >> "$GITHUB_STEP_SUMMARY"
+          ( cd dist && ls -la ) >> "$GITHUB_STEP_SUMMARY"
