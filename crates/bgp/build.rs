@@ -1,21 +1,23 @@
 //! Generate the GoBGP gRPC client from the vendored protos.
 //!
-//! Only runs when the `gobgp` feature is on, so a deployment using the embedded
-//! speaker — or the mock, which is what `mode observe` uses — compiles without
-//! a protobuf toolchain anywhere near it.
+//! Only compiled against a build that selects the `gobgp` feature, so a
+//! deployment using the mock — which is what `mode observe` runs — needs no
+//! protobuf toolchain anywhere near it. Build scripts see the crate's own
+//! features as cfgs, which is what lets the optional build-dependencies be
+//! referenced at all.
 //!
-//! `protoc` comes from `protoc-bin-vendored` rather than the host. It runs on
-//! the build machine, so every cross target gets it for free and no contributor
-//! has to install anything. The alternative, committing the generated code,
-//! would mean thousands of lines nobody reads in every diff.
+//! `protoc` comes from `protoc-bin-vendored` rather than the host, so it runs
+//! on the build machine, every cross target gets it for free, and no
+//! contributor has to install anything. The alternative — committing the
+//! generated code — would put thousands of lines nobody reads into every diff.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto");
+    generate()
+}
 
-    if std::env::var("CARGO_FEATURE_GOBGP").is_err() {
-        return Ok(());
-    }
-
+#[cfg(feature = "gobgp")]
+fn generate() -> Result<(), Box<dyn std::error::Error>> {
     // prost-build shells out to protoc. Pointing it at the vendored binary is
     // what keeps `cargo build` working on a machine that has never heard of
     // protobuf.
@@ -37,5 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             &["proto/"],
         )?;
+    Ok(())
+}
+
+#[cfg(not(feature = "gobgp"))]
+fn generate() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }

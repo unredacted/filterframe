@@ -83,6 +83,15 @@ additive-only rule enforceable rather than merely intended — a daemon without
 `CAP_NET_ADMIN` cannot install a route or rewrite a firewall rule however wrong
 its inputs are.
 
+## Documentation
+
+| Runbook | Covers |
+|---|---|
+| [policy-loss](docs/runbooks/policy-loss.md) | What happens when the policy source is unreachable, and why holding is correct |
+| [edge-policy](docs/runbooks/edge-policy.md) | How transit suppression works, per platform, and the one test that matters |
+| [bgp-backends](docs/runbooks/bgp-backends.md) | What a confirmation actually proves, and what dying does to each backend |
+| [return-path](docs/runbooks/return-path.md) | Why diversion is gated on the tunnel, and the `operstate` trap |
+
 ## Development
 
 ```

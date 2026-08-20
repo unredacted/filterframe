@@ -20,6 +20,7 @@ mod presence;
 mod probe;
 mod reconcile;
 mod status;
+mod tunnel;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -160,6 +161,38 @@ enum Command {
         bps: Option<u64>,
     },
 
+    /// Print the return-path configuration for an operator to install.
+    ///
+    /// filterframe verifies the return path and refuses to divert when it is
+    /// not usable. It does not create it: that needs CAP_NET_ADMIN, which is
+    /// root over the whole dataplane, and the daemon ships with an empty
+    /// capability set on purpose. This emits the systemd-networkd units with
+    /// the MTU arithmetic and the two settings people get wrong already done.
+    TunnelRender {
+        /// Interface name, matching `return-tunnel` in the config.
+        interface: String,
+
+        /// Our end of the tunnel.
+        #[arg(long)]
+        local: String,
+
+        /// The provider's end.
+        #[arg(long)]
+        remote: String,
+
+        /// Provider-assigned GRE key, if they use one. Costs four bytes of MTU.
+        #[arg(long)]
+        key: Option<u32>,
+
+        /// Address to put on the tunnel, e.g. the /30 the provider assigned.
+        #[arg(long)]
+        address: Option<String>,
+
+        /// Render an IPv6 tunnel.
+        #[arg(long)]
+        ipv6: bool,
+    },
+
     /// Print the resolved version.
     ///
     /// Exists as a subcommand as well as a flag so that a package's install
@@ -177,7 +210,7 @@ impl Command {
             | Self::Plan { config, .. }
             | Self::Status { config, .. }
             | Self::Explain { config, .. } => config.as_ref(),
-            Self::Version => None,
+            Self::Version | Self::TunnelRender { .. } => None,
         };
         explicit
             .cloned()
@@ -282,6 +315,28 @@ fn main() -> ExitCode {
     let path = cli.command.config_path();
 
     match cli.command {
+        Command::TunnelRender {
+            interface,
+            local,
+            remote,
+            key,
+            address,
+            ipv6,
+        } => {
+            print!(
+                "{}",
+                tunnel::render(&tunnel::Request {
+                    interface,
+                    local,
+                    remote,
+                    key,
+                    address,
+                    ipv6,
+                })
+            );
+            ExitCode::from(EXIT_OK)
+        }
+
         Command::Version => {
             println!("filterframe {}", filterframe_common::VERSION);
             ExitCode::from(EXIT_OK)
