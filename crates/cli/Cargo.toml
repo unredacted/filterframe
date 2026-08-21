@@ -61,8 +61,12 @@ on, as BGP announcements: a host route with a blackhole community for the fast \
 tier, and a scrubbing-provider diversion for the slow one. It never detects an \
 attack, never forwards a packet, and never configures an interface."""
 depends = "$auto"
+# The binary path must start with exactly `target/release/` — that is the
+# literal prefix cargo-deb rewrites to `target/<triple>/release/` when built
+# with `--target`. Writing it as `../../target/release/` parses, and then
+# silently packages the host binary into a cross-built .deb, or nothing at all.
 assets = [
-    ["../../target/release/filterframe", "usr/bin/", "755"],
+    ["target/release/filterframe", "usr/bin/", "755"],
     ["../../conf/example.conf", "etc/filterframe/example.conf", "644"],
     ["../../README.md", "usr/share/doc/filterframe/README.md", "644"],
     ["debian/README.Debian", "usr/share/doc/filterframe/README.Debian", "644"],

@@ -122,7 +122,10 @@ jobs:
           key: ${{ runner.os }}-pkg-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
       - run: cargo install cross --locked --version 0.2.5
-      - run: cargo install cargo-deb --locked --version 2.7.0
+      # cargo-deb is pinned exactly and bumped in a reviewed PR. 2.7.0 could not
+          # parse `resolver = "3"` at all — its cargo_toml only knew resolvers 1 and 2 —
+          # which failed the packaging step outright.
+      - run: cargo install cargo-deb --locked --version 3.7.0
 
       # Reproducible: the timestamp comes from the commit, not from the clock.
       - name: Build release
