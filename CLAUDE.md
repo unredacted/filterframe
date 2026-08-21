@@ -73,7 +73,10 @@ that states the conclusion after an em dash. CI green before review.
 
 - The additive-only invariant above.
 - `Instant` for every damping timer; wall clock only for facts derived from another system's
-  timestamps. There is a `clippy.toml` rule enforcing this.
+  timestamps, or for a value written down for a human to read later. Nothing enforces this
+  mechanically — it is a review rule, so check it by hand. (A `clippy.toml` with
+  `disallowed-methods` for `SystemTime::now` would do it, at the cost of a justified `#[allow]` at
+  each of the half-dozen legitimate uses. Worth doing; not done.)
 - Metric names, which are an operator-facing contract — append-only once shipped.
 - The `.deb` and systemd unit's empty capability set. filterframe needs no privilege; that emptiness
   is what makes the invariant enforceable rather than merely intended.

@@ -44,10 +44,22 @@ pub fn path(state_dir: impl AsRef<Path>) -> PathBuf {
 
 /// Record what each module is in the middle of.
 ///
-/// Written **before** the actions it authorises, so a process killed between
-/// the two leaves a journal that over-states progress rather than under-stating
-/// it. That direction is deliberate: re-asserting a step that already happened
-/// is free, because every action is idempotent, whereas skipping one is not.
+/// Written **after** the tick whose intent it records, once per tick and only
+/// when that intent changed.
+///
+/// This used to claim the opposite — written before the actions it authorises,
+/// so that a process killed between the two over-states progress rather than
+/// under-stating it. The daemon has never done that: a tick decides and acts as
+/// one step, and the journal is written when it returns. So a process killed
+/// mid-tick leaves an entry that *under*-states progress, which is the direction
+/// the old comment said was dangerous.
+///
+/// Rather than reorder the write, recovery was made indifferent to it.
+/// `Machine::recover` now resolves a journaled `Diverted` to `Announcing`, so an
+/// entry that over-states progress and one that under-states it both land on
+/// "re-assert the scrubber, let transit come back, re-confirm before suppressing
+/// it again". The ordering is no longer load-bearing, which is a better place for
+/// a durability guarantee to be than in a comment about write order.
 pub fn write(
     state_dir: impl AsRef<Path>,
     modules: BTreeMap<String, String>,
