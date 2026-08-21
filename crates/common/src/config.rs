@@ -941,7 +941,117 @@ impl Config {
                 ));
             }
         }
+        // Module sections are bound at start. Each module parses its own section
+        // once, into its own state, and the reload path replaces only the shared
+        // `Config` — so accepting an edit here would report "OK reloaded" while
+        // the module went on using the values it started with.
+        //
+        // Refused rather than applied because applying it means rebuilding a
+        // module, and a module's state *is* its damping: every dwell, every
+        // hold clock and every ceiling would restart at once, mid-incident,
+        // which is a worse surprise than being told to restart. The two
+        // directives that make this urgent are `never-blackhole` — the fastest
+        // lever during a mistaken mitigation — and `divertible-prefix`, where a
+        // silent no-op splits the planner's view from the module's and every
+        // affected diversion is refused as not-divertible until a restart.
+        if !modules_equivalent(&self.modules, &new.modules) {
+            let changed = module_delta(&self.modules, &new.modules);
+            return Err(format!(
+                "module sections cannot change on reload ({changed}); each module parses \
+                 its section once at start, and its damping clocks are that state. \
+                 Restart instead."
+            ));
+        }
         Ok(())
+    }
+}
+
+/// Refuse a directive this build parses but does not act on.
+///
+/// The alternative — accept it and ignore it — is strictly worse than a typo.
+/// A typo is caught by `unknown_directive`; a directive that is *accepted* and
+/// inert leaves an operator believing a guard is in force. `ca-file` was the
+/// sharp end of that: a private CA named here and never installed reads as
+/// pinned TLS while the connection validates against the system trust store.
+///
+/// These come back as the feature lands. Until then the refusal names the thing
+/// that actually does the job, where there is one.
+fn not_yet_honoured(line: usize, key: &str, why: &str) -> ConfigError {
+    ConfigError::parse(
+        line,
+        format!(
+            "`{key}` is not honoured by this version, and accepting it would leave you \
+             believing it was: {why}. Remove it"
+        ),
+    )
+}
+
+/// One module section reduced to what it actually means: a name and a
+/// line-number-free, order-free view of its directives.
+type ModuleShape = (String, Vec<(String, Vec<String>)>);
+
+/// A module section's directives, without their source lines and in a stable
+/// order.
+///
+/// Order within a section is not semantic — every module reads its directives by
+/// key — and the line each one sat on is not either.
+fn module_body(m: &ModuleSection) -> Vec<(String, Vec<String>)> {
+    let mut d: Vec<_> = m
+        .directives
+        .iter()
+        .map(|x| (x.key.clone(), x.args.clone()))
+        .collect();
+    d.sort();
+    d
+}
+
+fn module_shapes(v: &[ModuleSection]) -> Vec<ModuleShape> {
+    let mut s: Vec<ModuleShape> = v.iter().map(|m| (m.name.clone(), module_body(m))).collect();
+    s.sort();
+    s
+}
+
+/// Whether two module lists say the same thing.
+///
+/// Compared on *content*, never with `==`: `ModuleSection` and `RawDirective`
+/// both carry their source line, so a plain equality check calls a module
+/// changed whenever an unrelated edit higher up the file shifts it down — which
+/// would refuse a `log-level` reload for having moved a `module` block.
+fn modules_equivalent(old: &[ModuleSection], new: &[ModuleSection]) -> bool {
+    module_shapes(old) == module_shapes(new)
+}
+
+/// Name which module sections differ, so the refusal says what to look at.
+///
+/// A refusal an operator has to diff by hand is a refusal they will work around.
+fn module_delta(old: &[ModuleSection], new: &[ModuleSection]) -> String {
+    let names = |v: &[ModuleSection]| -> Vec<String> {
+        let mut n: Vec<String> = v.iter().map(|m| m.name.clone()).collect();
+        n.sort();
+        n
+    };
+    if names(old) != names(new) {
+        return format!(
+            "modules were added or removed: {} -> {}",
+            names(old).join(", "),
+            names(new).join(", ")
+        );
+    }
+    // Same content comparison as `modules_equivalent`, for the same reason: a
+    // shifted line number is not an edit.
+    let mut edited: Vec<&str> = new
+        .iter()
+        .filter(|n| {
+            old.iter()
+                .find(|o| o.name == n.name)
+                .is_none_or(|o| module_body(o) != module_body(n))
+        })
+        .map(|n| n.name.as_str())
+        .collect();
+    edited.sort_unstable();
+    match edited.as_slice() {
+        [] => "the sections were reordered".to_string(),
+        one => format!("edited: module {}", one.join(", module ")),
     }
 }
 
@@ -959,7 +1069,9 @@ fn parse_global(cfg: &mut Config, line: usize, key: &str, args: &[&str]) -> Resu
         "log-level" => cfg.global.log_level = parse_enum(line, key, args)?,
         "mode" => cfg.global.mode = parse_enum(line, key, args)?,
         "tick-interval" => cfg.global.tick_interval = parse_duration_arg(line, key, args)?,
-        "converge-deadline" => cfg.global.converge_deadline = parse_duration_arg(line, key, args)?,
+        "converge-deadline" => {
+            return Err(not_yet_honoured(line, key, "nothing bounds a tick yet"));
+        }
         "tier-rule" => cfg.tier_rules.push(parse_tier_rule(line, args)?),
         other => return Err(unknown_directive(line, "global", other)),
     }
@@ -974,18 +1086,37 @@ fn parse_policy_source(cfg: &mut Config, line: usize, key: &str, args: &[&str]) 
         "pop" => p.pop = Some(one_arg(line, key, args)?),
         "request-timeout" => p.request_timeout = parse_duration_arg(line, key, args)?,
         "failure-threshold" => {
-            let n: u32 = parse_scalar(line, key, args)?;
-            if n == 0 {
+            return Err(not_yet_honoured(
+                line,
+                key,
+                "a failed poll already holds every engagement, and nothing counts \
+                 consecutive failures toward a different behaviour",
+            ));
+        }
+        "on-policy-loss" => {
+            // `hold` is what the daemon does, and the only thing it can do while
+            // the additive-only invariant stands. Accepting the word is honest;
+            // accepting `drain` would not be.
+            let chosen: PolicyLoss = parse_enum(line, key, args)?;
+            if chosen != PolicyLoss::Hold {
                 return Err(ConfigError::parse(
                     line,
-                    "`failure-threshold` must be at least 1; zero would declare the policy \
-                     source lost before the first poll completed",
+                    "`on-policy-loss drain` is not implemented: filterframe only ever adds \
+                     BGP objects, and withdrawing everything because a policy engine is \
+                     unreachable is the failure the whole design exists to prevent. \
+                     Use `hold`, and bound it with the rtbh module's `max-lifetime`",
                 ));
             }
-            p.failure_threshold = n;
+            p.on_policy_loss = chosen;
         }
-        "on-policy-loss" => p.on_policy_loss = parse_enum(line, key, args)?,
-        "policy-loss-grace" => p.policy_loss_grace = parse_duration_arg(line, key, args)?,
+        "policy-loss-grace" => {
+            return Err(not_yet_honoured(
+                line,
+                key,
+                "the ceiling on holding is per-module — see the rtbh module's \
+                 `max-lifetime`",
+            ));
+        }
         "ca-file" => p.ca_file = Some(PathBuf::from(one_arg(line, key, args)?)),
         other => return Err(unknown_directive(line, "policy-source", other)),
     }
@@ -1617,14 +1748,47 @@ peer t1
         assert!(s.contains("can never fire"), "{s}");
     }
 
+    /// A directive this build parses but does not act on is refused, and says
+    /// so. Accepting it silently is strictly worse than a typo: a typo is caught
+    /// by `unknown_directive`, where an accepted inert directive leaves an
+    /// operator believing a guard is in force.
     #[test]
-    fn zero_failure_threshold_is_refused() {
+    fn directives_this_version_does_not_honour_are_refused() {
+        for (section_anchor, directive) in [
+            ("  url https://policy.example.net", "failure-threshold 3"),
+            ("  url https://policy.example.net", "policy-loss-grace 15m"),
+            ("  node-id test1", "converge-deadline 2s"),
+        ] {
+            let err = parse_err(
+                &MINIMAL.replace(section_anchor, &format!("{section_anchor}\n  {directive}")),
+            );
+            let s = format!("{err}");
+            assert!(s.contains("not honoured"), "{directive}: {s}");
+            assert!(s.contains("Remove it"), "{directive}: {s}");
+        }
+    }
+
+    /// `hold` is what the daemon does. `drain` would withdraw protection because
+    /// a policy engine was unreachable, which is the failure the whole design
+    /// exists to prevent — so it is refused rather than accepted and ignored.
+    #[test]
+    fn on_policy_loss_drain_is_refused_and_hold_is_accepted() {
         let err = parse_err(&MINIMAL.replace(
             "  url https://policy.example.net",
-            "  url https://policy.example.net\n  failure-threshold 0",
+            "  url https://policy.example.net\n  on-policy-loss drain",
         ));
         let s = format!("{err}");
-        assert!(s.contains("at least 1"), "{s}");
+        assert!(s.contains("only ever adds"), "{s}");
+        assert!(
+            s.contains("max-lifetime"),
+            "should name the real ceiling: {s}"
+        );
+
+        let cfg = parse_ok(&MINIMAL.replace(
+            "  url https://policy.example.net",
+            "  url https://policy.example.net\n  on-policy-loss hold",
+        ));
+        assert_eq!(cfg.policy_source.on_policy_loss, PolicyLoss::Hold);
     }
 
     // -- reload semantics ----------------------------------------------------
@@ -1659,6 +1823,43 @@ peer t1
         let a = parse_ok(MINIMAL);
         let b = parse_ok(&MINIMAL.replace("  local-as 64512", "  local-as 64513"));
         assert!(a.restart_only_delta(&b).is_err());
+    }
+
+    /// A module edit that reported "OK reloaded" and did nothing was the worst
+    /// of both worlds: `never-blackhole` is the fastest lever during a mistaken
+    /// mitigation, and adding it live left the operator believing it was in
+    /// force. Refused, and the refusal names the section to look at.
+    #[test]
+    fn editing_a_module_section_on_reload_is_refused() {
+        let with_module = format!("{MINIMAL}\nmodule rtbh\n  max-active 64\n");
+        let a = parse_ok(&with_module);
+        let b = parse_ok(&with_module.replace(
+            "  max-active 64",
+            "  max-active 64\n  never-blackhole 198.51.100.1/32",
+        ));
+        let e = a.restart_only_delta(&b).unwrap_err();
+        assert!(e.contains("module sections cannot change"), "{e}");
+        assert!(e.contains("module rtbh"), "should name the section: {e}");
+        assert!(e.contains("Restart instead"), "{e}");
+    }
+
+    #[test]
+    fn adding_a_module_on_reload_is_refused() {
+        let a = parse_ok(MINIMAL);
+        let b = parse_ok(&format!("{MINIMAL}\nmodule rtbh\n  max-active 8\n"));
+        let e = a.restart_only_delta(&b).unwrap_err();
+        assert!(e.contains("added or removed"), "{e}");
+    }
+
+    /// An unchanged module section must not block a reload of the things that
+    /// *are* hot — otherwise the refusal would swallow the whole feature.
+    #[test]
+    fn an_unchanged_module_section_does_not_block_a_hot_edit() {
+        let with_module = format!("{MINIMAL}\nmodule rtbh\n  max-active 64\n");
+        let a = parse_ok(&with_module);
+        let b =
+            parse_ok(&with_module.replace("  node-id test1", "  node-id test1\n  log-level debug"));
+        assert!(a.restart_only_delta(&b).is_ok(), "log-level must stay hot");
     }
 
     #[test]
