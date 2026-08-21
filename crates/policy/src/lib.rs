@@ -79,6 +79,12 @@ const MAX_PAGES: usize = 20;
 /// Three, because the cost is one or two ticks of delay releasing a mitigation
 /// — which is the safe direction — and the benefit is that a transient
 /// server-side fault cannot withdraw protection on its own.
+///
+/// **Consecutive means consecutive.** Any poll that fails resets the count (see
+/// [`HttpPolicySource::lost`]): a failure is not an empty answer, and letting
+/// the two interleave meant three empties spread across a flapping engine
+/// satisfied a check whose entire purpose is that one transient fault cannot
+/// withdraw protection by itself.
 const EMPTY_CONFIRMATIONS: u32 = 3;
 
 /// Reads the active mitigation set.
@@ -116,9 +122,28 @@ impl HttpPolicySource {
     /// The token is passed in rather than read here so that the file-permission
     /// check lives in one place, with the rest of preflight.
     pub fn new(cfg: &PolicySourceConfig, token: Option<String>) -> Result<Self, BuildError> {
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(cfg.request_timeout)
-            .user_agent(concat!("filterframe/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("filterframe/", env!("CARGO_PKG_VERSION")));
+
+        // `ca-file` names the authority the policy engine's certificate must
+        // chain to. Refused loudly rather than skipped: a CA that is configured
+        // and not installed reads to an operator as pinned TLS while the
+        // connection is in fact validating against the system trust store, which
+        // is the one failure mode a TLS setting must never have.
+        if let Some(path) = &cfg.ca_file {
+            let pem = std::fs::read(path).map_err(|e| BuildError::CaFile {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            })?;
+            let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| BuildError::CaFile {
+                path: path.display().to_string(),
+                detail: format!("{e} (expected a PEM-encoded certificate)"),
+            })?;
+            builder = builder.add_root_certificate(cert);
+        }
+
+        let http = builder
             .build()
             .map_err(|e| BuildError::Http(e.to_string()))?;
 
@@ -150,6 +175,23 @@ impl HttpPolicySource {
             last_fresh_at: self.last_fresh_at,
             why,
         }
+    }
+
+    /// A poll that failed outright, which also **breaks an empty streak**.
+    ///
+    /// [`EMPTY_CONFIRMATIONS`] means consecutive empty *answers*, and a poll that
+    /// never produced an answer is not one of them. Leaving the counter standing
+    /// let unrelated failures interleave — empty, unreachable, unreachable,
+    /// empty, unreachable, empty — and three empties spread across a flapping
+    /// engine then satisfied a check whose entire purpose is that a transient
+    /// server-side fault cannot withdraw protection by itself. A flapping engine
+    /// is exactly when that pattern occurs.
+    ///
+    /// Used for every failure return; the unconfirmed-empty return deliberately
+    /// keeps its own count and calls [`Self::stale`] directly.
+    fn lost(&mut self, why: StaleReason) -> MitigationView {
+        self.empty_streak = 0;
+        self.stale(why)
     }
 
     async fn fetch_page(
@@ -247,14 +289,14 @@ impl PolicySource for HttpPolicySource {
         loop {
             pages += 1;
             if pages > MAX_PAGES {
-                return self.stale(StaleReason::Pagination(format!(
+                return self.lost(StaleReason::Pagination(format!(
                     "more than {MAX_PAGES} pages; refusing to treat a truncated set as complete"
                 )));
             }
 
             let (page, skew) = match self.fetch_page(cursor.as_deref()).await {
                 Ok(v) => v,
-                Err(why) => return self.stale(why),
+                Err(why) => return self.lost(why),
             };
             self.skew = skew;
 
@@ -263,7 +305,7 @@ impl PolicySource for HttpPolicySource {
                     Ok(m) => collected.push(m),
                     // One bad item fails the whole poll. A shortened list looks
                     // exactly like mitigations having ended.
-                    Err(e) => return self.stale(StaleReason::Malformed(e.to_string())),
+                    Err(e) => return self.lost(StaleReason::Malformed(e.to_string())),
                 }
             }
 
@@ -274,13 +316,13 @@ impl PolicySource for HttpPolicySource {
             let Some(next) = page.next_cursor else {
                 // The signature of the zero-limit bug, and of any other
                 // server-side pagination fault.
-                return self.stale(StaleReason::Pagination(
+                return self.lost(StaleReason::Pagination(
                     "has_more is set but no cursor was returned".into(),
                 ));
             };
 
             if Some(&next) == cursor.as_ref() {
-                return self.stale(StaleReason::Pagination(
+                return self.lost(StaleReason::Pagination(
                     "the cursor did not advance; pagination is looping".into(),
                 ));
             }
@@ -316,10 +358,17 @@ impl PolicySource for HttpPolicySource {
 }
 
 /// Why a client could not be built.
+///
+/// `CaFile` is separate from `Http` because the operator response differs: a
+/// path that cannot be read or parsed is a file they can go and look at, where a
+/// client that will not build is a build-time problem they cannot.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error("cannot build the HTTP client: {0}")]
     Http(String),
+
+    #[error("`ca-file` {path} is not usable: {detail}")]
+    CaFile { path: String, detail: String },
 }
 
 /// The engine's clock minus ours, from the response's `Date` header.

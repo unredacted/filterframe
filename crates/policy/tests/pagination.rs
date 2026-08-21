@@ -394,3 +394,54 @@ async fn a_transient_empty_result_does_not_accumulate() {
         "the streak must have reset to 1, not carried over"
     );
 }
+
+/// **A failed poll is not an empty answer.** Interleaving the two used to walk
+/// the confirmation counter up regardless — empty, 503, empty, 503, empty — so
+/// three empties spread across a flapping engine believed the empty set and
+/// withdrew protection. A flapping engine is exactly when that pattern occurs,
+/// and it is exactly when withdrawing is worst.
+#[tokio::test]
+async fn a_failed_poll_breaks_an_empty_streak() {
+    let busy = page(&[item("m1", "198.51.100.5")], false, None);
+    let empty = page(&[], false, None);
+    let stub = Stub::serve_with_status(vec![
+        (200, busy),
+        (200, empty.clone()),
+        (503, "upstream is unhappy".into()),
+        (200, empty.clone()),
+        (503, "upstream is unhappy".into()),
+        (200, empty),
+    ])
+    .await;
+    let mut client = stub.client();
+
+    assert!(client.poll().await.is_fresh(), "setup: a busy poll");
+
+    assert!(matches!(
+        stale_reason(&client.poll().await),
+        StaleReason::UnconfirmedEmpty { seen: 1, .. }
+    ));
+    assert!(matches!(
+        stale_reason(&client.poll().await),
+        StaleReason::Malformed(_)
+    ));
+
+    // Back to empty. Were failures transparent, this would be the second
+    // confirmation; the failure reset it, so it is the first again.
+    assert!(
+        matches!(
+            stale_reason(&client.poll().await),
+            StaleReason::UnconfirmedEmpty { seen: 1, .. }
+        ),
+        "a failed poll must reset the confirmation count"
+    );
+    assert!(matches!(
+        stale_reason(&client.poll().await),
+        StaleReason::Malformed(_)
+    ));
+    let last = client.poll().await;
+    assert!(
+        !last.is_fresh(),
+        "two empties separated by failures must not add up to a believed empty set"
+    );
+}

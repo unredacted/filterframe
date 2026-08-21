@@ -39,6 +39,12 @@ use serde::Deserialize;
 /// ticks rather than in one, which is fine: the rate threshold is paired with a
 /// duration threshold, so nothing that needs a rate is urgent in the first tick
 /// anyway.
+///
+/// It is also the **concurrency** cap, not a queue length: the ten are issued at
+/// once, so a tick costs one `request-timeout` rather than ten. That matters
+/// because the daemon drives the tick on the thread that also polls signals and
+/// the return-path probe — a serialised budget put a thirty-second stall in
+/// front of both.
 pub const LOOKUP_BUDGET: usize = 10;
 
 /// How long a sample is reused before it is worth spending a lookup on.
@@ -132,11 +138,45 @@ impl RateEnricher {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        self.last_spent = 0;
-        for victim in candidates.into_iter().take(LOOKUP_BUDGET) {
-            let bps = self.fetch(victim, now_unix + skew).await;
-            self.cache.insert(victim, Sample { bps, taken: now });
-            self.last_spent += 1;
+        let spend: Vec<IpAddr> = candidates.into_iter().take(LOOKUP_BUDGET).collect();
+        self.last_spent = spend.len();
+
+        // Issued **concurrently**, and the budget is the concurrency cap rather
+        // than a queue length.
+        //
+        // These lookups are independent — one victim's history says nothing
+        // about another's — but awaiting them one at a time made the worst case
+        // `LOOKUP_BUDGET * request-timeout`, which at the defaults is thirty
+        // seconds. The daemon drives a tick with `block_on` on the same thread
+        // that polls signals and the return-path probe, so a slow policy engine
+        // during a large incident stalled SIGTERM and stalled the probe that is
+        // supposed to notice a dead tunnel inside a second.
+        let mut lookups = tokio::task::JoinSet::new();
+        for victim in spend {
+            // Cloned per task rather than borrowed: `reqwest::Client` shares one
+            // connection pool across clones, so this is a handle copy and not a
+            // new pool.
+            let http = self.http.clone();
+            let base = self.base.clone();
+            let token = self.token.clone();
+            let engine_now = now_unix + skew;
+            lookups.spawn(async move {
+                (
+                    victim,
+                    fetch(&http, &base, token.as_deref(), victim, engine_now).await,
+                )
+            });
+        }
+        while let Some(joined) = lookups.join_next().await {
+            match joined {
+                Ok((victim, bps)) => {
+                    self.cache.insert(victim, Sample { bps, taken: now });
+                }
+                // A panicked lookup is still just a missing sample: the victim
+                // ends up without a rate and rate rules will not fire for it,
+                // which is the safe direction.
+                Err(e) => tracing::debug!(error = %e, "a rate lookup did not complete"),
+            }
         }
 
         for m in mitigations {
@@ -146,42 +186,57 @@ impl RateEnricher {
                 .filter(|s| now.saturating_duration_since(s.taken) < MAX_SAMPLE_AGE)
                 .and_then(|s| s.bps);
         }
+
+        // Drop what can no longer be read. An entry past `MAX_SAMPLE_AGE` is
+        // already filtered out above, so keeping it buys nothing and the map
+        // otherwise grew by one entry per distinct victim for the lifetime of
+        // the process.
+        self.cache
+            .retain(|_, s| now.saturating_duration_since(s.taken) < MAX_SAMPLE_AGE);
+    }
+}
+
+/// The newest event for `victim` that is recent enough to be about the attack
+/// now in progress.
+///
+/// A free function taking what it needs by value so each lookup can run as its
+/// own task. Borrowing `&self` here is what forced the sequential loop.
+async fn fetch(
+    http: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    victim: IpAddr,
+    engine_now: i64,
+) -> Option<u64> {
+    let url = format!("{base}/v1/ip/{victim}/history");
+    let mut req = http
+        .get(&url)
+        .query(&[("limit", HISTORY_LIMIT.to_string())]);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
     }
 
-    /// The newest event for `victim` that is recent enough to be about the
-    /// attack now in progress.
-    async fn fetch(&self, victim: IpAddr, engine_now: i64) -> Option<u64> {
-        let url = format!("{}/v1/ip/{victim}/history", self.base);
-        let mut req = self
-            .http
-            .get(&url)
-            .query(&[("limit", HISTORY_LIMIT.to_string())]);
-        if let Some(t) = &self.token {
-            req = req.bearer_auth(t);
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            tracing::debug!(%victim, status = %r.status(), "rate lookup returned an error status");
+            return None;
         }
+        Err(e) => {
+            tracing::debug!(%victim, error = %e, "rate lookup failed");
+            return None;
+        }
+    };
 
-        let resp = match req.send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::debug!(%victim, status = %r.status(), "rate lookup returned an error status");
-                return None;
-            }
-            Err(e) => {
-                tracing::debug!(%victim, error = %e, "rate lookup failed");
-                return None;
-            }
-        };
+    let body: HistoryResponse = match resp.json().await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::debug!(%victim, error = %e, "rate lookup returned an unreadable body");
+            return None;
+        }
+    };
 
-        let body: HistoryResponse = match resp.json().await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::debug!(%victim, error = %e, "rate lookup returned an unreadable body");
-                return None;
-            }
-        };
-
-        newest_usable(&body.events, engine_now)
-    }
+    newest_usable(&body.events, engine_now)
 }
 
 /// The `bps` of the newest event within [`MAX_SAMPLE_AGE`], if any.
