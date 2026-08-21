@@ -82,7 +82,14 @@ jobs:
       # covers lib and bins only, and the host clippy run above sees exactly one
       # triple — so without this, a test that fails to compile on aarch64, or a
       # cfg-gated path only reachable on musl, ships green.
-      - run: cargo clippy --workspace --all-targets --all-features --target "${{ matrix.target }}" -- -D warnings
+      #
+      # Run through `cross`, not bare cargo. `reqwest`'s rustls feature pulls
+      # aws-lc-sys, which needs a C compiler for the *target*, and the runner
+      # has no aarch64 or musl cross-toolchain. Linting in a different
+      # environment from the one you build in is how a lint goes green while
+      # the build goes red — which is exactly what happened the first time this
+      # ran.
+      - run: cross clippy --workspace --all-targets --all-features --target "${{ matrix.target }}" -- -D warnings
 
       - run: cross build --workspace --release --target "${{ matrix.target }}"
 

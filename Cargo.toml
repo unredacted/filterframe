@@ -79,6 +79,11 @@ tokio = { version = "1.53.1", default-features = false, features = ["rt-multi-th
 # The feature is `rustls`, not `rustls-tls`: 0.13 renamed it, and every example
 # written before that still says the old name. rustls is also the default TLS
 # backend from 0.13 on, so a musl build needs no OpenSSL.
+#
+# It does still need a C compiler: 0.13's rustls provider is aws-lc-rs, which
+# builds aws-lc-sys through cc and cmake. That is why every cross-target step in
+# CI — including clippy — runs inside `cross` rather than on the bare runner. If
+# this ever moves to a pure-Rust provider, that indirection can go with it.
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "query", "rustls", "http2", "charset"] }
 
 # Jittered exponential backoff. `backoff` is the obvious name and the wrong
