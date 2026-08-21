@@ -73,6 +73,16 @@ const DEFAULT_WITHDRAW_HOLD: Duration = Duration::from_secs(30);
 /// shift.
 const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(1800);
 
+/// Whether two prefixes cover any address in common.
+///
+/// Two prefixes of the same family overlap exactly when one contains the
+/// other's network address, so this is symmetric by construction rather than by
+/// the caller remembering to test both ways. Different families never overlap,
+/// which `IpNet::contains` already reports as false.
+fn overlaps(a: IpNet, b: IpNet) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
 #[derive(Debug, Clone)]
 struct Held {
     /// When this engagement was first announced. Monotonic, and used only for
@@ -121,11 +131,15 @@ impl RtbhModule {
     }
 
     /// Whether an operator has forbidden this prefix outright.
+    ///
+    /// Overlap in **either** direction is a refusal. Asking only whether the
+    /// never-entry contains the engagement missed the case that matters most: a
+    /// covering announcement blackholes every address inside it, so with
+    /// `max-prefix-length` relaxed below /32 a `never-blackhole 198.51.100.1/32`
+    /// entry did not stop a blackhole of 198.51.100.0/24 — the guard an operator
+    /// reaches for during a mistaken mitigation silently did nothing.
     fn is_protected(&self, prefix: IpNet) -> Option<IpNet> {
-        self.never
-            .iter()
-            .find(|n| n.contains(&prefix.addr()) || n.contains(&prefix.network()))
-            .copied()
+        self.never.iter().find(|n| overlaps(**n, prefix)).copied()
     }
 
     fn prefix_floor(&self, prefix: IpNet) -> u8 {
@@ -269,12 +283,22 @@ impl TierModule for RtbhModule {
         if let Some((v, line)) = directive(section, "max-lifetime") {
             self.max_lifetime =
                 parse_duration(v).map_err(|e| format!("line {line}: `max-lifetime`: {e}"))?;
-            if self.max_lifetime <= self.withdraw_hold {
-                return Err(format!(
-                    "line {line}: `max-lifetime` must exceed `withdraw-hold`, or an \
-                     engagement would expire before it could ever be released cleanly"
-                ));
-            }
+        }
+        // Checked unconditionally, after both directives have been parsed.
+        // Nesting it inside the `max-lifetime` branch meant raising only
+        // `withdraw-hold` past the 30m default slipped through, and every
+        // undemanded engagement then tripped the ceiling before its dwell could
+        // release it — churn wearing a safety guard's clothes.
+        if self.max_lifetime <= self.withdraw_hold {
+            let line = directive(section, "max-lifetime")
+                .or_else(|| directive(section, "withdraw-hold"))
+                .map_or(section.line, |(_, l)| l);
+            return Err(format!(
+                "line {line}: `max-lifetime` ({}s) must exceed `withdraw-hold` ({}s), or an \
+                 engagement would expire before it could ever be released cleanly",
+                self.max_lifetime.as_secs(),
+                self.withdraw_hold.as_secs()
+            ));
         }
         Ok(())
     }
@@ -461,6 +485,34 @@ mod tests {
         assert!(matches!(out.refused[0].1, Refusal::Protected(_)));
     }
 
+    /// The direction the guard used to miss. Blackholing a covering prefix
+    /// blackholes every address inside it, so a protected host must refuse the
+    /// aggregate too — otherwise the never-list is escapable by announcing
+    /// something shorter.
+    #[test]
+    fn a_protected_host_is_not_reachable_through_a_covering_prefix() {
+        let mut m = module(&[
+            ("max-prefix-length", "24"),
+            ("never-blackhole", "198.51.100.1/32"),
+        ]);
+        let out = m.refine(&want(&["198.51.100.0/24"]), Instant::now());
+        assert!(
+            out.effective.is_empty(),
+            "the covering prefix blackholes the protected host"
+        );
+        assert!(matches!(out.refused[0].1, Refusal::Protected(_)));
+    }
+
+    /// An unrelated prefix is still allowed — the overlap test must not become
+    /// a blanket refusal.
+    #[test]
+    fn protection_does_not_refuse_an_unrelated_prefix() {
+        let mut m = module(&[("never-blackhole", "198.51.100.1/32")]);
+        let out = m.refine(&want(&["198.51.100.2/32"]), Instant::now());
+        assert_eq!(out.effective.len(), 1);
+        assert!(out.refused.is_empty());
+    }
+
     /// Refused at, not truncated to: a partially applied blackhole set splits
     /// traffic along a line nobody chose.
     #[test]
@@ -632,6 +684,20 @@ mod tests {
             ]))
             .unwrap_err();
         assert!(e.contains("must exceed"), "{e}");
+    }
+
+    /// The same rule against the *default* ceiling. The check used to live
+    /// inside the `max-lifetime` branch, so raising only `withdraw-hold` past
+    /// the 30m default was accepted and every undemanded engagement then
+    /// expired before its dwell could release it.
+    #[test]
+    fn a_dwell_longer_than_the_default_lifetime_is_refused() {
+        let mut m = RtbhModule::new();
+        let e = m
+            .configure(&section(&[("withdraw-hold", "45m")]))
+            .unwrap_err();
+        assert!(e.contains("must exceed"), "{e}");
+        assert!(e.contains("line 1"), "should cite the line it saw: {e}");
     }
 
     #[test]
