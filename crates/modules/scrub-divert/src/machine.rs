@@ -181,6 +181,15 @@ impl Machine {
     ///
     /// If the signal is up, the scrubber must be too — otherwise the prefix is
     /// announced by nobody.
+    ///
+    /// **What this does and does not prove.** [`State::scrubber_up`] means "we
+    /// are announcing to the scrubber", not "the scrubber accepted it", so this
+    /// predicate rules out the structural version of the outage and not the
+    /// operational one. The operational half is carried by the transitions
+    /// instead: the signal is raised only from `Settling`, which is reachable
+    /// only through `QuorumMet` plus a settle dwell. Any arm that reaches
+    /// `Diverted` by another route would satisfy `invariant_holds` and still be
+    /// a bug, which is why re-demand mid-teardown resumes at `Announcing`.
     pub fn invariant_holds(&self) -> bool {
         !self.state.signal_up() || self.state.scrubber_up()
     }
@@ -230,10 +239,19 @@ impl Machine {
             (Restoring, Settled) => (Draining, vec![]),
             (Draining, Settled) => (Idle, vec![WithdrawScrubber]),
 
-            // Re-demanded mid-teardown: raise the signal again rather than
-            // finishing the teardown and starting over. The scrubber path is
-            // still up, so this is safe and avoids a whole cycle of churn.
-            (Restoring | Draining, Demanded) => (Diverted, vec![RaiseSignal]),
+            // Re-demanded mid-teardown. The scrubber announcement is still up,
+            // so there is no need to withdraw it and start a whole new cycle —
+            // but the signal must **not** go straight back up. We are in a
+            // teardown because the quorum was lost or the return path failed,
+            // and neither of those is undone by the demand returning. Resuming
+            // at `Announcing` keeps the scrubber path and re-runs the
+            // confirmation and the settle dwell before transit is suppressed
+            // again.
+            //
+            // 2026-08: raising the signal directly from here re-suppressed
+            // transit with a quorum that was known to be lost, which is the
+            // prefix-announced-by-nobody outage this module exists to prevent.
+            (Restoring | Draining, Demanded) => (Announcing, vec![AnnounceScrubber]),
 
             // -- everything else ---------------------------------------------
             //
@@ -261,6 +279,8 @@ impl Machine {
     ///
     /// A transition state resumes as though the step had **not** completed,
     /// because re-doing an idempotent announce is free and skipping one is not.
+    /// `Diverted` is treated the same way: see the arm below for why a
+    /// journaled diversion is re-confirmed rather than trusted.
     pub fn recover(journaled: State) -> Self {
         let state = match journaled {
             // Mid-engage: transit was never suppressed, so unwinding to Idle is
@@ -276,9 +296,20 @@ impl Machine {
             // would shorten the dwell protecting the gap.
             State::Restoring | State::Draining => State::Restoring,
 
-            // Resting states resume as themselves.
             State::Idle => State::Idle,
-            State::Diverted => State::Diverted,
+
+            // **Not** resumed as itself. A journaled `Diverted` says the signal
+            // was up when the journal was last written; it does not say the
+            // scrubber still has the path, and the quorum evidence that
+            // justified raising the signal died with the sessions that gave it.
+            // Resuming at `Announcing` re-asserts the scrubber, lets the signal
+            // route be withdrawn (which restores transit — the safe direction),
+            // and re-confirms before suppressing transit again.
+            //
+            // This is also what makes the journal's write ordering non
+            // load-bearing: an entry that over-states progress and one that
+            // under-states it now resolve the same way.
+            State::Diverted => State::Announcing,
         };
         Self { state }
     }
@@ -539,8 +570,10 @@ mod tests {
         assert_eq!(m.state, State::Idle);
     }
 
-    /// Re-demanded mid-teardown should raise the signal again rather than
-    /// completing the teardown and starting a whole new cycle.
+    /// Re-demanded mid-teardown should keep the scrubber path rather than
+    /// completing the teardown and starting a whole new cycle — but it must not
+    /// put the signal straight back up, because whatever drove the teardown
+    /// (lost quorum, dead return path) is not undone by the demand returning.
     #[test]
     fn a_demand_during_teardown_re_engages_without_a_full_cycle() {
         let mut m = Machine::at(State::Diverted);
@@ -548,7 +581,53 @@ mod tests {
         assert_eq!(m.state, State::Restoring);
 
         let actions = m.step(Event::Demanded);
-        assert_eq!(actions, vec![Action::RaiseSignal]);
+        assert_eq!(actions, vec![Action::AnnounceScrubber]);
+        assert_eq!(m.state, State::Announcing, "the scrubber path is kept");
+        assert!(
+            m.state.transit_up(),
+            "transit must not be re-suppressed yet"
+        );
+    }
+
+    /// The property the exhaustive invariant check cannot see: the signal rises
+    /// only out of `Settling`, which is reachable only via `QuorumMet` and a
+    /// settle dwell. Any other arm producing `RaiseSignal` would suppress
+    /// transit on evidence nobody gathered.
+    #[test]
+    fn the_signal_only_ever_rises_out_of_settling() {
+        for &s in ALL_STATES {
+            for &e in ALL_EVENTS {
+                let mut m = Machine::at(s);
+                if m.step(e).contains(&Action::RaiseSignal) {
+                    assert_eq!(
+                        (s, e),
+                        (State::Settling, Event::Settled),
+                        "{s:?} + {e:?} raised the signal without a confirmed quorum \
+                         and a settle dwell"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A teardown driven by a lost quorum must not be undone by the demand
+    /// coming back: the quorum is still lost.
+    #[test]
+    fn a_lost_quorum_is_not_forgiven_by_a_returning_demand() {
+        let mut m = Machine::at(State::Diverted);
+        m.step(Event::QuorumLost);
+        assert_eq!(m.state, State::Restoring);
+
+        m.step(Event::Demanded);
+        assert!(
+            m.state.transit_up(),
+            "transit was re-suppressed with the quorum still lost"
+        );
+
+        // It takes a fresh quorum and a fresh dwell to get back.
+        m.step(Event::QuorumMet);
+        assert_eq!(m.state, State::Settling);
+        assert_eq!(m.step(Event::Settled), vec![Action::RaiseSignal]);
         assert_eq!(m.state, State::Diverted);
     }
 
@@ -572,19 +651,40 @@ mod tests {
     }
 
     #[test]
-    fn resting_states_resume_as_themselves() {
+    fn idle_resumes_as_itself() {
         assert_eq!(Machine::recover(State::Idle).state, State::Idle);
-        assert_eq!(Machine::recover(State::Diverted).state, State::Diverted);
     }
 
-    /// Recovering into Diverted must re-assert the scrubber, not just the
-    /// signal — the crash may have dropped the session that carried it.
+    /// A journaled `Diverted` is re-confirmed, not trusted. The quorum evidence
+    /// that justified suppressing transit died with the sessions that gave it,
+    /// and the journal cannot say whether the signal route is still standing.
     #[test]
-    fn recovering_into_diverted_re_asserts_both_halves() {
+    fn a_journaled_diversion_re_confirms_before_suppressing_transit_again() {
         let m = Machine::recover(State::Diverted);
+        assert_eq!(m.state, State::Announcing);
+        assert!(m.state.transit_up(), "transit must be allowed back first");
+
         let a = m.resume_actions();
-        assert!(a.contains(&Action::AnnounceScrubber));
-        assert!(a.contains(&Action::RaiseSignal));
+        assert!(
+            a.contains(&Action::AnnounceScrubber),
+            "the scrubber path must be re-asserted"
+        );
+        assert!(
+            !a.contains(&Action::RaiseSignal),
+            "the signal must not go back up on a journal entry alone"
+        );
+    }
+
+    /// No recovered state may re-raise the signal, whatever the journal said.
+    #[test]
+    fn no_recovery_path_raises_the_signal() {
+        for &s in ALL_STATES {
+            let a = Machine::recover(s).resume_actions();
+            assert!(
+                !a.contains(&Action::RaiseSignal),
+                "recovering from {s:?} would suppress transit without re-confirming"
+            );
+        }
     }
 
     /// Duplicate and late events are normal in a polling loop and must not be

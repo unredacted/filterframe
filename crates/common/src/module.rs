@@ -145,6 +145,37 @@ impl ReturnPath {
     }
 }
 
+/// How much of a quorum a speaker could actually establish for one path.
+///
+/// Counted by the reconciler from [`crate::bgp::Advertisement`] verdicts and
+/// handed to whichever module owns the path, so that `common` carries the
+/// arithmetic and no module has to speak BGP to learn whether its announcement
+/// landed.
+///
+/// The two counts are deliberately separate rather than a ratio.
+/// `confirmed` drives "we may proceed"; `settled_negative` drives "waiting will
+/// not help", which is what lets a doomed sequence unwind at once instead of
+/// burning a deadline. A peer that answered [`crate::bgp::Advertisement::Unknown`]
+/// is in **neither** count — an unanswerable question is not a yes and not a no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct PathEvidence {
+    /// Peers confirming the path at or above the fidelity the caller required.
+    pub confirmed: u8,
+    /// Peers whose answer is settled and negative.
+    pub settled_negative: u8,
+}
+
+impl PathEvidence {
+    /// Whether anything at all was established, either way.
+    ///
+    /// A speaker that cannot answer produces no evidence, and no evidence must
+    /// never be read as a negative one: it leaves a sequence where it is rather
+    /// than unwinding it.
+    pub fn is_empty(self) -> bool {
+        self.confirmed == 0 && self.settled_negative == 0
+    }
+}
+
 /// One mitigation mechanism.
 ///
 /// Implementations live in their own crates under `crates/modules/`, depend
@@ -186,6 +217,31 @@ pub trait TierModule: Send {
     /// [`ReturnPath::allows_engage`] and treats [`ReturnPath::demands_return`]
     /// while engaged as an emergency.
     fn set_return_path(&mut self, _path: ReturnPath, _now: Instant) {}
+
+    /// Report what the speaker could establish about a path this module holds.
+    ///
+    /// A no-op for tiers that act on a single announcement and need no
+    /// confirmation — the fast tier withdraws nothing on the strength of a
+    /// quorum, so it has no use for one. The divert tier does: it suppresses a
+    /// prefix toward transit, and the whole safety argument is that it never
+    /// does so before enough of the scrubber's reflectors have the path.
+    ///
+    /// Called only for keys in the module's own effective set, and only when the
+    /// speaker can produce evidence meaning more than "we made a local function
+    /// call" — see [`crate::bgp::RibObserver::max_fidelity`]. An implementation
+    /// must treat [`PathEvidence::is_empty`] as *no information* and leave its
+    /// sequence where it is.
+    fn observe(&mut self, _key: &PathKey, _evidence: PathEvidence, _now: Instant) {}
+
+    /// Lines describing this module's own internal progress, for `status`.
+    ///
+    /// The reconciler reports what is *announced*; only the module knows where a
+    /// multi-step sequence has got to. A prefix stuck partway through one is
+    /// invisible in the engagement list — it looks like a normal announcement —
+    /// so it has to be said here or not at all.
+    fn progress(&self, _now: Instant) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Serialise whatever this module must remember across a restart.
     ///

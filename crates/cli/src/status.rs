@@ -47,6 +47,14 @@ pub struct Snapshot {
     pub engagements: Vec<String>,
     pub dwelling: usize,
     pub refused: Vec<String>,
+    /// Where each module's multi-step sequences have got to.
+    ///
+    /// `#[serde(default)]` so a snapshot written by an older daemon still reads:
+    /// `status` is the command an operator reaches for mid-incident, and it
+    /// refusing to parse a file half a version out of date would be the worst
+    /// possible moment for it.
+    #[serde(default)]
+    pub progress: Vec<String>,
 }
 
 pub fn path(state_dir: impl AsRef<Path>) -> std::path::PathBuf {
@@ -143,6 +151,16 @@ pub fn render(state_dir: &Path, snap: Option<&Snapshot>) -> String {
         ));
     }
 
+    // An announcement says nothing about how far a multi-step sequence has got.
+    // A prefix announced to a scrubber but not yet diverted appears in
+    // ENGAGEMENTS looking finished, so the sequence has to be spelled out.
+    if !s.progress.is_empty() {
+        out.push_str("\nSEQUENCES\n");
+        for p in &s.progress {
+            out.push_str(&format!("  {p}\n"));
+        }
+    }
+
     if !s.refused.is_empty() {
         out.push_str("\nREFUSED\n");
         for r in &s.refused {
@@ -172,6 +190,20 @@ pub fn render(state_dir: &Path, snap: Option<&Snapshot>) -> String {
         attention.push(format!(
             "{} mitigation(s) were decided but cannot be acted on by this node",
             s.unhandled
+        ));
+    }
+    // A sequence waiting on a quorum is announcing to a scrubber while transit
+    // still carries the prefix. That is not a mitigation, and it does not look
+    // like a problem anywhere else in this report.
+    let waiting = s
+        .progress
+        .iter()
+        .filter(|p| p.contains("announcing"))
+        .count();
+    if waiting > 0 {
+        attention.push(format!(
+            "{waiting} diversion(s) are waiting for a scrubber quorum and are not yet \
+             mitigating anything"
         ));
     }
     if !s.refused.is_empty() {
@@ -216,6 +248,7 @@ pub fn snapshot_from(
             .iter()
             .map(|(k, _, why)| format!("{k}  {why}"))
             .collect(),
+        progress: outcome.progress.clone(),
     }
 }
 
@@ -245,7 +278,30 @@ mod tests {
             engagements: vec!["rtbh:198.51.100.5/32".into()],
             dwelling: 0,
             refused: vec![],
+            progress: vec![],
         }
+    }
+
+    /// A diversion that is announcing but not yet diverted must be visible and
+    /// must raise attention: transit is still carrying the prefix, so nothing is
+    /// being mitigated, and the ENGAGEMENTS list alone makes it look finished.
+    #[test]
+    fn a_sequence_waiting_on_a_quorum_is_reported_and_flagged() {
+        let d = tempdir("progress");
+        let mut s = snap();
+        s.progress = vec![
+            "divert 198.51.100.0/24  announcing for 90s — waiting for 2 of 3 reflectors; \
+             transit still carrying"
+                .into(),
+        ];
+        let text = render(&d, Some(&s));
+        assert!(text.contains("SEQUENCES"), "{text}");
+        assert!(text.contains("announcing for 90s"), "{text}");
+        assert!(
+            text.contains("waiting for a scrubber quorum"),
+            "must reach ATTENTION: {text}"
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// The requirement that shapes the whole command: an operator reaches for

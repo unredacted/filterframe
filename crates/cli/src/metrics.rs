@@ -295,6 +295,7 @@ mod tests {
             dwelling: 0,
             failed: 0,
             stale_reason: None,
+            progress: vec![],
         }
     }
 

@@ -198,8 +198,23 @@ impl RouteOriginator for MockSpeaker {
     }
 
     async fn list_originated(&self) -> Result<Vec<PathKey>, BgpError> {
+        // `Unreachable` is the one fault a *read* can express, and it must be
+        // honoured here: the reconciler's response to an unreadable RIB — do
+        // nothing at all, because a difference computed from nothing withdraws
+        // everything — is otherwise unreachable from a test, which is exactly
+        // the branch a fault-injecting mock exists to reach.
+        //
+        // `Unknown` and `AcceptButNeverAdvertise` are mutation semantics: the
+        // first means "the request may well have landed", the second describes
+        // an announcement that is accepted and silently filtered. Neither says
+        // anything about a read, so both are left pending for the call they are
+        // about rather than being swallowed here.
         let mut s = self.state.lock().await;
         s.calls.push(Call::ListOriginated);
+        if matches!(s.fault, Some(Fault::Unreachable)) {
+            s.fault = None;
+            return Err(BgpError::Unreachable("mock: injected".into()));
+        }
         let mut v: Vec<_> = s.originated.keys().cloned().collect();
         v.sort();
         Ok(v)

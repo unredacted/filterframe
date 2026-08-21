@@ -404,6 +404,97 @@ async fn an_unreadable_speaker_produces_no_actions() {
     assert_eq!(out.originated, 0);
 }
 
+/// The branch that guards the whole loop: an unreadable RIB must not be read as
+/// an empty one. A difference computed against nothing makes every held path
+/// look like surplus, which is a mass teardown.
+///
+/// Distinct from `an_unreadable_speaker_produces_no_actions` in that the desired
+/// set here is genuinely empty, so a tick that *did* proceed would withdraw —
+/// the assertion has something to catch.
+#[tokio::test]
+async fn an_unreadable_speaker_does_not_withdraw_what_it_holds() {
+    let s = speaker().await;
+    let mut r = Reconciler::new(
+        config(),
+        Scripted::new(vec![
+            MitigationView::Fresh(vec![mitigation("m1", "198.51.100.5")]),
+            MitigationView::Fresh(vec![]),
+        ]),
+        s.clone(),
+        modules(),
+    );
+
+    r.tick(Instant::now()).await;
+    assert_eq!(s.originated().await.len(), 1, "setup failed");
+
+    // The demand is gone this tick, so a proceeding tick would withdraw. The
+    // read fails instead, and a failed read must decide nothing.
+    s.clear_calls().await;
+    s.inject(filterframe_bgp::mock::Fault::Unreachable).await;
+    let out = r.tick(Instant::now()).await;
+
+    assert_eq!(out.failed, 1, "the failed read must be counted");
+    assert_eq!(out.withdrawn, 0);
+    assert!(
+        s.mutating_calls().await.is_empty(),
+        "a failed read produced BGP activity: {:?}",
+        s.mutating_calls().await
+    );
+    assert_eq!(
+        s.originated().await.len(),
+        1,
+        "the engagement was withdrawn on the strength of a read that failed"
+    );
+}
+
+/// Adoption and convergence must come from the *same* read of the speaker.
+///
+/// When they were two reads, a transient failure on the first deferred adoption
+/// while the second succeeded — so the modules claimed nothing, every inherited
+/// path computed as surplus, and a restart became a mass teardown.
+#[tokio::test]
+async fn a_failed_read_cannot_converge_without_having_adopted() {
+    use filterframe_common::bgp::{OriginateRequest, PathKey, RouteOriginator};
+    use filterframe_common::config::Tier;
+
+    let s = speaker().await;
+    // A path left behind by a previous incarnation.
+    let inherited = PathKey {
+        prefix: "198.51.100.5/32".parse().unwrap(),
+        tier: Tier::Rtbh,
+    };
+    let _ = s
+        .originate(&OriginateRequest {
+            key: inherited.clone(),
+            peers: vec!["t1".into()],
+            communities: vec![],
+            next_hop: None,
+        })
+        .await;
+
+    // The engine reports nothing active, so anything not adopted is surplus.
+    let mut r = Reconciler::new(
+        config(),
+        Scripted::fresh(vec![vec![]]),
+        s.clone(),
+        modules(),
+    );
+
+    s.clear_calls().await;
+    s.inject(filterframe_bgp::mock::Fault::Unreachable).await;
+    let out = r.tick(Instant::now()).await;
+    assert_eq!(out.failed, 1);
+    assert_eq!(
+        s.originated().await.len(),
+        1,
+        "an inherited path was withdrawn by a tick that never adopted it"
+    );
+
+    // The next tick reads successfully, adopts, and only then may release.
+    let out = r.tick(Instant::now()).await;
+    assert_eq!(out.failed, 0, "the retry must succeed");
+}
+
 /// An unknown outcome is not a failure. The path may well have landed, so the
 /// next tick must see it as held rather than announcing it a second time.
 #[tokio::test]

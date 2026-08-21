@@ -18,6 +18,18 @@
 //! only what they are already holding. Nothing can be released for lack of
 //! demand, because there is no demand to be absent from.
 //!
+//! # Confirmation comes before the decision
+//!
+//! Between reading what the speaker holds and asking the modules what they want,
+//! the tick gathers advertisement verdicts for every path held and hands them to
+//! whichever module owns it. That ordering is deliberate: whether a scrubber
+//! actually took a path is an *input* to the divert sequence, not a report on it,
+//! and without it that sequence has nothing that can move it out of `announcing`.
+//!
+//! It happens on the stale path too. A quorum lost while diverted has to be
+//! acted on whether or not the policy engine is reachable — the two facts are
+//! unrelated, and the dangerous one is the quorum.
+//!
 //! # The one thing a stale view may still withdraw
 //!
 //! A module's own ceiling. `max-lifetime` measures how long an engagement has
@@ -30,12 +42,25 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use filterframe_common::bgp::{OriginateRequest, PathKey, RouteOriginator};
+use filterframe_common::bgp::{
+    Advertisement, Fidelity, OriginateRequest, PathKey, RibObserver, RouteOriginator,
+};
 use filterframe_common::config::Config;
 use filterframe_common::mitigation::MitigationView;
-use filterframe_common::module::{ReturnPath, TierModule};
+use filterframe_common::module::{PathEvidence, ReturnPath, TierModule};
 use filterframe_common::plan::desired_state;
 use filterframe_policy::PolicySource;
+
+/// The weakest verdict allowed to count toward a quorum.
+///
+/// [`Fidelity::PolicyEligible`] is the floor because it is the weakest thing
+/// that says anything about the *world*: the path is best for the peer and
+/// passes its export policy. Everything below it —
+/// [`Fidelity::Synthetic`] — establishes only that a local function call
+/// returned, and a prefix must never be suppressed toward transit on the
+/// strength of that. It is also why observe mode never reaches a quorum: the
+/// mock's ceiling is `Synthetic`, so a diversion cannot be half-believed there.
+const MIN_QUORUM_FIDELITY: Fidelity = Fidelity::PolicyEligible;
 
 /// What one tick did, for the log line and the metrics.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -57,6 +82,12 @@ pub struct TickOutcome {
     /// mechanism.
     pub failed: usize,
     pub stale_reason: Option<String>,
+    /// Where each module's own multi-step sequences have got to.
+    ///
+    /// Collected because the announcement list cannot show it: a prefix
+    /// announced to a scrubber but not yet diverted looks exactly like a
+    /// finished engagement from outside the module.
+    pub progress: Vec<String>,
 }
 
 /// Ties the policy source, the planner, the tier modules and the speaker
@@ -74,7 +105,7 @@ pub struct Reconciler<P, S> {
 impl<P, S> Reconciler<P, S>
 where
     P: PolicySource,
-    S: RouteOriginator,
+    S: RouteOriginator + RibObserver,
 {
     pub fn new(config: Config, policy: P, speaker: S, modules: Vec<Box<dyn TierModule>>) -> Self {
         Self {
@@ -148,10 +179,38 @@ where
 
     /// Run one full step.
     pub async fn tick(&mut self, now: Instant) -> TickOutcome {
-        self.adopt_once(now).await;
+        let mut outcome = TickOutcome::default();
+
+        // **One read of the speaker per tick**, shared by adoption and the
+        // difference computed below.
+        //
+        // These used to be two separate reads, and the pair had a hole in it: a
+        // transient failure on the adoption read followed by a success on the
+        // convergence read produced a tick where no module had adopted anything
+        // and every inherited path therefore looked like surplus. Reading once
+        // makes that unrepresentable — either we know what we hold and adopt it,
+        // or we know nothing and do nothing.
+        let held = match self.speaker.list_originated().await {
+            Ok(v) => v,
+            Err(e) => {
+                // We cannot see what we hold, so we cannot compute a
+                // difference. Doing nothing is right: the next tick retries,
+                // and nothing was torn down on the strength of a failed read.
+                tracing::warn!(error = %e, "cannot read what the speaker holds; skipping this tick");
+                outcome.failed += 1;
+                return outcome;
+            }
+        };
+        self.adopt_once(&held, now);
+
+        // Confirmation evidence is gathered *before* the modules decide, because
+        // whether the scrubber actually took a path is an input to the divert
+        // sequence rather than a report on it.
+        self.observe_paths(&held, now).await;
+
+        let have: BTreeSet<PathKey> = held.into_iter().collect();
 
         let view = self.policy.poll().await;
-        let mut outcome = TickOutcome::default();
 
         // Whether the planner is reached at all is the entire difference
         // between the two paths, and it is decided by the type: `fresh()`
@@ -209,18 +268,6 @@ where
             }
         };
 
-        let have: BTreeSet<PathKey> = match self.speaker.list_originated().await {
-            Ok(v) => v.into_iter().collect(),
-            Err(e) => {
-                // We cannot see what we hold, so we cannot compute a
-                // difference. Doing nothing is right: the next tick retries,
-                // and nothing was torn down on the strength of a failed read.
-                tracing::warn!(error = %e, "cannot read what the speaker holds; skipping this tick");
-                outcome.failed += 1;
-                return outcome;
-            }
-        };
-
         for key in want.difference(&have) {
             match self.originate(key).await {
                 Ok(()) => outcome.originated += 1,
@@ -243,7 +290,88 @@ where
             }
         }
 
+        outcome.progress = self.modules.iter().flat_map(|m| m.progress(now)).collect();
+
         outcome
+    }
+
+    /// Ask the speaker what it can establish about each path we hold, and hand
+    /// the answer to whichever module owns it.
+    ///
+    /// This is the wire between [`RibObserver`] and the divert sequence, and
+    /// without it that sequence has no way to learn whether its announcement
+    /// landed — it announces to the scrubber and waits there indefinitely while
+    /// transit keeps carrying the prefix.
+    async fn observe_paths(&mut self, held: &[PathKey], now: Instant) {
+        // A backend that cannot establish anything stronger than a local
+        // function call has no evidence worth gathering, and asking anyway would
+        // manufacture a verdict out of nothing.
+        if self.speaker.max_fidelity() < MIN_QUORUM_FIDELITY {
+            return;
+        }
+
+        let peers = match self.speaker.peers().await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read peer state; no quorum evidence this tick");
+                return;
+            }
+        };
+
+        // Gathered into owned values first: the queries borrow the config to
+        // resolve peers, and handing the results to the modules needs them
+        // mutably.
+        let mut gathered: Vec<(PathKey, PathEvidence)> = Vec::new();
+        for key in held {
+            // Peers are matched by address, not by name: a sidecar names its
+            // neighbours by address and knows nothing of the names an operator
+            // chose, so the configured name is not a join key.
+            let targets: Vec<(String, u64)> = self
+                .config
+                .peers
+                .iter()
+                .filter(|c| c.allow_tiers.contains(&key.tier))
+                .filter_map(|c| c.address)
+                .filter_map(|addr| peers.iter().find(|p| p.address == addr))
+                .map(|p| (p.name.clone(), p.epoch))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+
+            let mut evidence = PathEvidence::default();
+            for (peer, epoch) in &targets {
+                match self.speaker.advertised(peer, key.prefix).await {
+                    Ok(Advertisement::Advertised {
+                        fidelity,
+                        peer_epoch,
+                    }) if peer_epoch == *epoch && fidelity >= MIN_QUORUM_FIDELITY => {
+                        evidence.confirmed = evidence.confirmed.saturating_add(1);
+                    }
+                    // Settled and negative: an export policy will not relent and
+                    // a prefix limit will not un-reach itself, so waiting out the
+                    // deadline would only delay the alert.
+                    Ok(Advertisement::Suppressed { .. }) => {
+                        evidence.settled_negative = evidence.settled_negative.saturating_add(1);
+                    }
+                    // Absent, Unknown, a verdict from a session that has since
+                    // flapped, or one too weak to count: no information. Counting
+                    // any of these as a "no" would unwind a sequence that is
+                    // merely still in progress.
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::debug!(path = %key, %peer, error = %e, "no verdict from this peer");
+                    }
+                }
+            }
+            gathered.push((key.clone(), evidence));
+        }
+
+        for (key, evidence) in gathered {
+            for module in &mut self.modules {
+                module.observe(&key, evidence, now);
+            }
+        }
     }
 
     /// Hand the modules whatever a previous incarnation left announced.
@@ -254,30 +382,25 @@ where
     /// tick rather than at construction, because the speaker may not be
     /// reachable when the daemon starts and refusing to start over that would
     /// be worse.
-    async fn adopt_once(&mut self, now: Instant) {
+    ///
+    /// Takes the list the caller already read rather than reading its own. That
+    /// is what makes "converged without having adopted" unrepresentable: the
+    /// only path to convergence runs through a successful read, and that same
+    /// read is the one adoption saw.
+    fn adopt_once(&mut self, existing: &[PathKey], now: Instant) {
         if self.adopted {
             return;
         }
-        match self.speaker.list_originated().await {
-            Ok(existing) => {
-                if !existing.is_empty() {
-                    tracing::info!(
-                        count = existing.len(),
-                        "adopting engagements left by a previous run"
-                    );
-                }
-                for module in &mut self.modules {
-                    module.adopt(Box::new(existing.iter().cloned()), now);
-                }
-                self.adopted = true;
-            }
-            Err(e) => {
-                // Not fatal, and deliberately not marked done: the next tick
-                // tries again. Converging before adoption has run would
-                // withdraw the very paths we are trying to inherit.
-                tracing::warn!(error = %e, "cannot read existing state yet; deferring adoption");
-            }
+        if !existing.is_empty() {
+            tracing::info!(
+                count = existing.len(),
+                "adopting engagements left by a previous run"
+            );
         }
+        for module in &mut self.modules {
+            module.adopt(Box::new(existing.iter().cloned()), now);
+        }
+        self.adopted = true;
     }
 
     async fn originate(&self, key: &PathKey) -> Result<(), ()> {
