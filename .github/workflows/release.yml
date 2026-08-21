@@ -72,10 +72,14 @@ jobs:
       - name: Build .deb
         if: matrix.deb
         run: |
+          # Explicit output path rather than globbing target/: a .deb from an
+          # earlier build can survive there, and copying both would put two
+          # packages claiming the same version into one release.
+          DEB="dist/filterframe_$(cat VERSION)_${{ matrix.arch }}.deb"
           SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct HEAD) \
             cargo deb -p filterframe-cli --target "${{ matrix.target }}" \
-              --no-build --no-strip
-          cp target/${{ matrix.target }}/debian/*.deb dist/
+              --no-build --no-strip \
+              --output "$DEB"
           ( cd dist && for f in *.deb; do sha256sum "$f" > "$f.sha256"; done )
 
       - uses: actions/upload-artifact@v7
