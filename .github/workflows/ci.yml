@@ -140,12 +140,19 @@ jobs:
         id: deb
         run: |
           VERSION="$(cat VERSION)~git$(git rev-parse --short HEAD)"
+          # An explicit output path rather than globbing the debian directory.
+          # `target/` is restored from cache, so a .deb from an earlier commit —
+          # named with that commit's sha — survives there, and `ls *.deb` then
+          # returns two lines and corrupts $GITHUB_OUTPUT.
+          OUT="dist/filterframe_${{ matrix.arch }}.deb"
+          mkdir -p dist
           SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct HEAD) \
             cargo deb -p filterframe-cli \
               --target "${{ matrix.target }}" \
               --no-build --no-strip \
-              --deb-version "$VERSION"
-          echo "path=$(ls target/${{ matrix.target }}/debian/*.deb)" >> "$GITHUB_OUTPUT"
+              --deb-version "$VERSION" \
+              --output "$OUT"
+          echo "path=$OUT" >> "$GITHUB_OUTPUT"
 
       # The point of building packages on every PR rather than only at release:
       # packaging breakage is caught by the change that caused it. Installing in
@@ -184,6 +191,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: filterframe-${{ matrix.arch }}-deb
-          path: target/${{ matrix.target }}/debian/*.deb
+          path: dist/*.deb
           retention-days: 14
           if-no-files-found: error

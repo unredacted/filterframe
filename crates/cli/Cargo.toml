@@ -60,11 +60,16 @@ filterframe executes DDoS mitigations that a policy engine has already decided \
 on, as BGP announcements: a host route with a blackhole community for the fast \
 tier, and a scrubbing-provider diversion for the slow one. It never detects an \
 attack, never forwards a packet, and never configures an interface."""
-# `$auto` derives dependencies from linked shared libraries, which cannot see a
-# binary the unit shells out to. ExecReload runs /bin/kill, so procps is a real
-# runtime dependency and the package has to say so — `systemd-analyze verify`
-# catches its absence, and it is right to.
-depends = "$auto, procps"
+# Declared explicitly rather than with `$auto`, which is not reproducible here.
+# `$auto` shells out to dpkg-shlibdeps, and that cannot inspect an aarch64 ELF
+# on an x86_64 runner — so the arm64 package silently came out with different
+# dependency metadata from the amd64 one, which is worse than either answer.
+#
+# libc6 >= 2.31 because the gnu targets are built in cross's containers, which
+# link against glibc 2.31 deliberately for backward compatibility. procps
+# because ExecReload runs /bin/kill, and no shared-library scan can see a binary
+# a unit file invokes.
+depends = "libc6 (>= 2.31), procps"
 # The binary path must start with exactly `target/release/` — that is the
 # literal prefix cargo-deb rewrites to `target/<triple>/release/` when built
 # with `--target`. Writing it as `../../target/release/` parses, and then
