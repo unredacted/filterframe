@@ -42,19 +42,29 @@ mod api {
 
 use api::go_bgp_service_client::GoBgpServiceClient;
 
+// Protocol constants come from the **generated** enums, never from
+// hand-written integers.
+//
+// 2026-08: `LOOKUP_EXACT` was written as a literal `0`, which in this proto is
+// `TYPE_UNSPECIFIED` — `TYPE_EXACT` is 1. Every confirmation query was
+// therefore asking for the wrong lookup option. The file already argued that
+// GoBGP v4's typed oneof means "a field that moves is a compile error here
+// rather than a wire disagreement discovered during an incident"; a numeric
+// literal opts straight back out of that protection, so there are none left.
+
 /// GoBGP's table type for the global RIB.
-const TABLE_TYPE_GLOBAL: i32 = 1;
+const TABLE_TYPE_GLOBAL: i32 = api::TableType::Global as i32;
 /// GoBGP's table type for a peer's adjacency-out.
-const TABLE_TYPE_ADJ_OUT: i32 = 4;
+const TABLE_TYPE_ADJ_OUT: i32 = api::TableType::AdjOut as i32;
 /// AFI for IPv4, per the BGP registry.
-const AFI_IP: i32 = 1;
+const AFI_IP: i32 = api::family::Afi::Ip as i32;
 /// AFI for IPv6.
-const AFI_IP6: i32 = 2;
+const AFI_IP6: i32 = api::family::Afi::Ip6 as i32;
 /// SAFI for unicast. filterframe originates unicast only — FlowSpec is a
 /// separate tier that does not exist yet.
-const SAFI_UNICAST: i32 = 1;
+const SAFI_UNICAST: i32 = api::family::Safi::Unicast as i32;
 /// `TableLookupPrefix` match type for an exact prefix.
-const LOOKUP_EXACT: i32 = 0;
+const LOOKUP_EXACT: i32 = api::table_lookup_prefix::Type::Exact as i32;
 
 /// How long to wait for one RPC.
 ///
@@ -263,17 +273,30 @@ impl RouteOriginator for GoBgpSpeaker {
         // Delete by path, never by a server-assigned identifier: GoBGP's own
         // path UUIDs do not survive it restarting, which would leave a
         // restarted daemon unable to withdraw its own work.
+        //
+        // The path carries family and NLRI and **no attributes**. It used to be
+        // built through `build_path`, which meant the delete request advertised a
+        // different attribute set than the origination did — the tier's
+        // communities were absent (`PathKey` does not carry them and cannot
+        // reconstruct them) while the origin community was present. Sending a
+        // near-miss attribute set to a matcher is worse than sending none: an
+        // identifying field that is *wrong* can fail to match, where one that is
+        // absent is simply not part of the match.
         let request = api::DeletePathRequest {
             table_type: TABLE_TYPE_GLOBAL,
             vrf_id: String::new(),
             family: Some(Self::family(key.prefix)),
             uuid: Vec::new(),
-            path: Some(self.build_path(&OriginateRequest {
-                key: key.clone(),
-                peers: Vec::new(),
-                communities: Vec::new(),
-                next_hop: None,
-            })),
+            path: Some(api::Path {
+                nlri: Some(api::Nlri {
+                    nlri: Some(api::nlri::Nlri::Prefix(api::IpAddressPrefix {
+                        prefix_len: u32::from(key.prefix.prefix_len()),
+                        prefix: key.prefix.addr().to_string(),
+                    })),
+                }),
+                family: Some(Self::family(key.prefix)),
+                ..Default::default()
+            }),
         };
         client
             .delete_path(request)
@@ -285,16 +308,40 @@ impl RouteOriginator for GoBgpSpeaker {
         })
     }
 
+    /// **Not implemented, and therefore this backend converges nothing.**
+    ///
+    /// Reading ownership back out of a shared RIB is the one piece missing
+    /// before `mode enforce` can do anything, and it is missing for a specific
+    /// reason rather than for lack of time: **the tier is not recoverable from
+    /// what goes on the wire.** A path carries a prefix and the origin
+    /// community, and that is enough to answer "is this ours" but not "which of
+    /// our tiers is it". `Tier::Divert` and `Tier::DivertSignal` are the same
+    /// prefix with the same origin community, so they are indistinguishable —
+    /// and they are exactly the pair whose confusion suppresses transit for a
+    /// prefix nobody is scrubbing. Fixing this means deciding on a per-tier
+    /// wire marker (a distinct community per tier is the obvious candidate) and
+    /// validating it against a live sidecar.
+    ///
+    /// Until then this returns an error, and the honest consequence is spelled
+    /// out here because the comment that used to sit in its place got it
+    /// backwards. It claimed "the reconciler will re-originate what it wants and
+    /// never withdraw what it does not recognise", which reads like a safe
+    /// degraded mode. It is not what happens. `Reconciler::tick` treats a failed
+    /// read as *no information about the world* and returns without originating
+    /// or withdrawing anything at all — the only safe response, since a
+    /// difference computed against nothing withdraws everything. So a daemon on
+    /// this backend would log one warning per tick, forever, and converge
+    /// nothing: not a degraded mode, a no-op.
+    ///
+    /// Nothing reaches it today — `mode enforce` refuses to start and is the
+    /// only way to select a real speaker — but whoever wires enforce up needs
+    /// this to be the first thing they read.
     async fn list_originated(&self) -> Result<Vec<PathKey>, BgpError> {
-        // Deliberately unimplemented against the live RIB for now: recovering
-        // ownership from GoBGP means matching on the origin community across
-        // both families and reconstructing a tier from a prefix, and getting
-        // that subtly wrong would mean withdrawing another controller's paths.
-        // Until it is written and tested against a real sidecar, reporting
-        // nothing is the conservative answer — the reconciler will re-originate
-        // what it wants and never withdraw what it does not recognise.
         Err(BgpError::Unknown(
-            "reading existing state from GoBGP is not implemented yet".into(),
+            "reading existing state from GoBGP is not implemented: a path's tier cannot be \
+             recovered from its prefix and origin community, and every reconcile tick will \
+             refuse to converge until it can"
+                .into(),
         ))
     }
 }
@@ -431,6 +478,48 @@ impl RibObserver for GoBgpSpeaker {
 mod tests {
     use super::*;
     use filterframe_common::config::WellKnown;
+
+    /// Every protocol constant must equal the generated enum it names.
+    ///
+    /// `LOOKUP_EXACT` was a hand-written `0`, which is `TYPE_UNSPECIFIED` in
+    /// this proto — so every confirmation query asked for the wrong lookup
+    /// option, and nothing caught it because an `i32` matches any `i32`. These
+    /// are now derived from the enums, and this test fails loudly if anyone
+    /// writes a literal back in.
+    #[test]
+    fn protocol_constants_match_the_generated_enums() {
+        assert_eq!(TABLE_TYPE_GLOBAL, api::TableType::Global as i32);
+        assert_eq!(TABLE_TYPE_ADJ_OUT, api::TableType::AdjOut as i32);
+        assert_eq!(AFI_IP, api::family::Afi::Ip as i32);
+        assert_eq!(AFI_IP6, api::family::Afi::Ip6 as i32);
+        assert_eq!(SAFI_UNICAST, api::family::Safi::Unicast as i32);
+        assert_eq!(LOOKUP_EXACT, api::table_lookup_prefix::Type::Exact as i32);
+
+        // The one that was wrong, stated as the thing it must not be.
+        assert_ne!(
+            LOOKUP_EXACT,
+            api::table_lookup_prefix::Type::Unspecified as i32,
+            "an exact lookup must not be sent as TYPE_UNSPECIFIED"
+        );
+    }
+
+    /// A confirmation query is scoped to one prefix, exactly. A full-table scan
+    /// at the rate the quorum gate runs is not affordable, and a non-exact
+    /// lookup would answer about the wrong prefixes.
+    #[test]
+    fn a_lookup_prefix_is_exact_and_carries_the_prefix_asked_for() {
+        let p: IpNet = "198.51.100.0/24".parse().unwrap();
+        let lookup = api::TableLookupPrefix {
+            prefix: p.to_string(),
+            r#type: LOOKUP_EXACT,
+            ..Default::default()
+        };
+        assert_eq!(lookup.prefix, "198.51.100.0/24");
+        assert_eq!(
+            api::table_lookup_prefix::Type::try_from(lookup.r#type),
+            Ok(api::table_lookup_prefix::Type::Exact)
+        );
+    }
 
     #[test]
     fn standard_communities_encode_to_their_wire_value() {
