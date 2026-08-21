@@ -59,15 +59,23 @@ pub enum Reading {
 }
 
 /// The gate's own state, with hysteresis.
+///
+/// Every non-`Up` variant carries *why*. Dropping the reason from a failing
+/// reading meant the daemon logged a bare `state=down` for what this module
+/// calls the most urgent condition it can report — an operator paged about a
+/// diversion being torn down could not tell an admin-down interface from a
+/// vanished one without going to look.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
     Up,
     /// Failing, but not yet enough to act on.
     Degraded {
         failures: u32,
+        why: String,
     },
     Down {
         since: Instant,
+        why: String,
     },
     Unknown {
         why: String,
@@ -98,8 +106,10 @@ impl Gate {
     pub fn describe(&self) -> String {
         match self {
             Self::Up => "up".into(),
-            Self::Degraded { failures } => format!("degraded ({failures} consecutive failures)"),
-            Self::Down { .. } => "down".into(),
+            Self::Degraded { failures, why } => {
+                format!("degraded ({failures} consecutive failures: {why})")
+            }
+            Self::Down { why, .. } => format!("down ({why})"),
             Self::Unknown { why } => format!("cannot determine ({why})"),
         }
     }
@@ -175,23 +185,26 @@ impl ReturnPathProbe {
             Reading::Down { why } => {
                 self.successes = 0;
                 self.gate = match &self.gate {
-                    Gate::Degraded { failures } if failures + 1 >= FAIL_THRESHOLD => {
-                        Gate::Down { since: now }
+                    Gate::Degraded { failures, .. } if failures + 1 >= FAIL_THRESHOLD => {
+                        Gate::Down { since: now, why }
                     }
-                    Gate::Degraded { failures } => Gate::Degraded {
+                    Gate::Degraded { failures, .. } => Gate::Degraded {
                         failures: failures + 1,
+                        why,
                     },
-                    Gate::Down { since } => Gate::Down { since: *since },
+                    // The reason is refreshed but `since` is not: how long it has
+                    // been down is what an operator is timing, and restarting
+                    // that on every poll would erase it.
+                    Gate::Down { since, .. } => Gate::Down { since: *since, why },
                     // First failure from up or unknown.
                     _ => {
                         if FAIL_THRESHOLD <= 1 {
-                            Gate::Down { since: now }
+                            Gate::Down { since: now, why }
                         } else {
-                            Gate::Degraded { failures: 1 }
+                            Gate::Degraded { failures: 1, why }
                         }
                     }
                 };
-                let _ = why;
             }
             Reading::Unknown { why } => {
                 // Not a failure, and not a success. It blocks engaging without
@@ -205,14 +218,50 @@ impl ReturnPathProbe {
     }
 
     /// Read the interface's current condition from sysfs.
+    ///
+    /// Linux only. sysfs does not exist elsewhere, and on a developer's macOS
+    /// machine every path under it is absent — which, read as a failure, put the
+    /// gate into `Down`, tore down every diversion and refused every new one.
+    /// The unit tests never caught it because they point `sysfs_root` at a
+    /// fabricated tree, so the gate stayed green while the daemon was broken on
+    /// the platform the project promises to develop on.
+    #[cfg(target_os = "linux")]
     fn read(&self) -> Reading {
         let dir = self.sysfs_root.join(&self.interface);
         if !dir.exists() {
-            return Reading::Down {
-                why: format!("interface {} does not exist", self.interface),
+            // `Unknown`, not `Down`. A path we cannot find is a path we cannot
+            // assess, and only a *confirmed* failure may undo a working
+            // diversion — a typo in `return-tunnel` must not be able to move a
+            // customer's prefix back across the Internet. It still blocks a new
+            // diversion, which is the half that matters for a name that is
+            // simply wrong.
+            return Reading::Unknown {
+                why: format!(
+                    "interface {} is not present under {}",
+                    self.interface,
+                    self.sysfs_root.display()
+                ),
             };
         }
         read_interface(&dir)
+    }
+
+    /// Off Linux there is no sysfs to read, so nothing can be established.
+    ///
+    /// Reported as `Unknown` rather than either verdict: the divert tier is
+    /// gated off, which is correct — this is not a filter node — and nothing
+    /// already up is torn down.
+    #[cfg(not(target_os = "linux"))]
+    fn read(&self) -> Reading {
+        // Honour an explicitly provided root anyway, so the hysteresis and the
+        // sysfs rules stay testable on a developer machine.
+        let dir = self.sysfs_root.join(&self.interface);
+        if dir.exists() {
+            return read_interface(&dir);
+        }
+        Reading::Unknown {
+            why: "this platform has no sysfs; the return path cannot be verified here".into(),
+        }
     }
 }
 
@@ -328,14 +377,34 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// An interface that is not there blocks a new diversion but must never tear
+    /// down a working one.
+    ///
+    /// It used to read as a confirmed `Down`, which meant a typo in
+    /// `return-tunnel` — or simply running on a machine with no sysfs — was
+    /// enough to move a customer's prefix back across the Internet. "I cannot
+    /// find it" is not "I have confirmed it is dead".
     #[test]
-    fn a_missing_interface_is_down() {
+    fn a_missing_interface_blocks_but_does_not_demand_a_return() {
         let mut p = ReturnPathProbe::with_root("nope0", std::env::temp_dir());
-        p.poll(Instant::now());
-        // Three readings to cross the threshold.
-        p.poll(Instant::now());
-        p.poll(Instant::now());
-        assert!(matches!(p.gate(), Gate::Down { .. }));
+        for _ in 0..=FAIL_THRESHOLD {
+            p.poll(Instant::now());
+        }
+        assert!(
+            matches!(p.gate(), Gate::Unknown { .. }),
+            "got {:?}",
+            p.gate()
+        );
+        assert!(!p.gate().allows_divert(), "must still block a new divert");
+        assert!(
+            !p.gate().as_return_path().demands_return(),
+            "an absent interface must not undo a working diversion"
+        );
+        assert!(
+            p.gate().describe().contains("nope0") || p.gate().describe().contains("no sysfs"),
+            "the reason must name what was looked for: {}",
+            p.gate().describe()
+        );
     }
 
     // -- hysteresis ----------------------------------------------------------
@@ -361,7 +430,7 @@ mod tests {
         assert!(p.gate().allows_divert());
 
         p.apply(Reading::Down { why: "x".into() }, now);
-        assert!(matches!(p.gate(), Gate::Degraded { failures: 1 }));
+        assert!(matches!(p.gate(), Gate::Degraded { failures: 1, .. }));
         assert!(
             !p.gate().allows_divert(),
             "degraded must not permit a new divert"
@@ -466,7 +535,11 @@ mod tests {
         use filterframe_common::module::ReturnPath;
         assert_eq!(Gate::Up.as_return_path(), ReturnPath::Up);
         assert_eq!(
-            Gate::Degraded { failures: 1 }.as_return_path(),
+            Gate::Degraded {
+                failures: 1,
+                why: "x".into()
+            }
+            .as_return_path(),
             ReturnPath::Blocked
         );
         assert_eq!(
@@ -475,7 +548,8 @@ mod tests {
         );
         assert_eq!(
             Gate::Down {
-                since: Instant::now()
+                since: Instant::now(),
+                why: "x".into()
             }
             .as_return_path(),
             ReturnPath::Down
@@ -492,7 +566,24 @@ mod tests {
     #[test]
     fn the_gate_describes_itself_usefully() {
         assert!(Gate::Up.describe().contains("up"));
-        assert!(Gate::Degraded { failures: 2 }.describe().contains('2'));
+        let degraded = Gate::Degraded {
+            failures: 2,
+            why: "operstate is down".into(),
+        }
+        .describe();
+        assert!(degraded.contains('2'), "{degraded}");
+        assert!(
+            degraded.contains("operstate is down"),
+            "the reason must survive into the description: {degraded}"
+        );
+        // The most urgent condition the daemon reports must never be a bare
+        // "down" with no reason attached.
+        let down = Gate::Down {
+            since: Instant::now(),
+            why: "administratively down (IFF_UP is clear)".into(),
+        }
+        .describe();
+        assert!(down.contains("IFF_UP"), "{down}");
         assert!(
             Gate::Unknown {
                 why: "no such file".into()
