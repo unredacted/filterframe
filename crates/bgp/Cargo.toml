@@ -1,0 +1,41 @@
+[package]
+name = "filterframe-bgp"
+description = "BGP speaker backends for filterframe: an in-memory mock, and the real ones."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+filterframe-common.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+# Optional: only a build that selects the gobgp backend pulls in a gRPC stack.
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+prost-types = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+
+[build-dependencies]
+tonic-prost-build = { workspace = true, optional = true }
+protoc-bin-vendored = { workspace = true, optional = true }
+
+[features]
+default = []
+# The GoBGP sidecar backend. Off by default so the common case — observe mode
+# against the mock — builds with no protobuf toolchain and no gRPC dependencies.
+gobgp = [
+    "dep:tonic",
+    "dep:prost-types",
+    "dep:tonic-prost",
+    "dep:prost",
+    "dep:tonic-prost-build",
+    "dep:protoc-bin-vendored",
+]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }

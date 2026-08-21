@@ -1,0 +1,95 @@
+[package]
+name = "filterframe-cli"
+description = "The filterframe daemon and operator CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "filterframe"
+path = "src/main.rs"
+
+[dependencies]
+filterframe-bgp.workspace = true
+filterframe-common.workspace = true
+filterframe-policy.workspace = true
+filterframe-rtbh.workspace = true
+filterframe-scrub-divert.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Unix, not Linux-only: the daemon loop, signal handling and pidfile identity
+# are portable, and development on macOS has to be able to run `filterframe run`
+# rather than only compile it. Linux-only work (netlink, sysfs) will be gated
+# where it lands, not here.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[features]
+default = []
+# Forwarded so a deployment can drop the gRPC stack entirely. The mock backend
+# is never optional: `mode observe` runs the whole daemon against it, and so
+# does every test.
+bgp-gobgp = ["filterframe-bgp/gobgp"]
+
+# Debian packaging. The .deb is the primary deliverable; tarballs exist for
+# hosts that are not Debian-family. Built by `make deb`, and verified on every
+# pull request by CI's `package` job, which installs the result in a clean
+# container and checks that the unit passes `systemd-analyze verify`.
+[package.metadata.deb]
+name = "filterframe"
+maintainer = "unredacted <filterframe@users.noreply.github.com>"
+copyright = "filterframe contributors, GPL-3.0-or-later"
+license-file = ["../../LICENSE", "0"]
+section = "net"
+priority = "optional"
+extended-description = """\
+filterframe executes DDoS mitigations that a policy engine has already decided \
+on, as BGP announcements: a host route with a blackhole community for the fast \
+tier, and a scrubbing-provider diversion for the slow one. It never detects an \
+attack, never forwards a packet, and never configures an interface."""
+# Declared explicitly rather than with `$auto`, which is not reproducible here.
+# `$auto` shells out to dpkg-shlibdeps, and that cannot inspect an aarch64 ELF
+# on an x86_64 runner — so the arm64 package silently came out with different
+# dependency metadata from the amd64 one, which is worse than either answer.
+#
+# libc6 >= 2.31 because the gnu targets are built in cross's containers, which
+# link against glibc 2.31 deliberately for backward compatibility. procps
+# because ExecReload runs /bin/kill, and no shared-library scan can see a binary
+# a unit file invokes.
+depends = "libc6 (>= 2.31), procps"
+# The binary path must start with exactly `target/release/` — that is the
+# literal prefix cargo-deb rewrites to `target/<triple>/release/` when built
+# with `--target`. Writing it as `../../target/release/` parses, and then
+# silently packages the host binary into a cross-built .deb, or nothing at all.
+assets = [
+    ["target/release/filterframe", "usr/bin/", "755"],
+    ["../../conf/example.conf", "etc/filterframe/example.conf", "644"],
+    ["../../README.md", "usr/share/doc/filterframe/README.md", "644"],
+    ["debian/README.Debian", "usr/share/doc/filterframe/README.Debian", "644"],
+]
+# example.conf is shipped as a reference and is never read by the daemon, so it
+# is not a conffile: an operator copies it to filterframe.conf and edits that.
+# Marking it would make dpkg prompt about a file nobody is expected to modify.
+
+[package.metadata.deb.systemd-units]
+unit-scripts = "debian"
+# Installed disabled and stopped on purpose. filterframe needs an
+# operator-supplied peer list and a policy-engine token before it can do
+# anything, so auto-starting would only produce a first-boot failure in the
+# journal that everyone learns to ignore.
+enable = false
+start = false
+restart-after-upgrade = true

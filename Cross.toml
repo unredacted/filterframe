@@ -1,0 +1,10 @@
+# `cross` runs cargo inside a container, and host environment variables do
+# not propagate unless listed here. Only one is needed: release.yml derives
+# SOURCE_DATE_EPOCH from the tag commit for reproducible .deb builds, and it
+# has to reach inside the container to have any effect.
+#
+# Notably absent: anything for protoc. The GoBGP gRPC backend commits its
+# generated code (regenerated behind FILTERFRAME_REGEN_PROTO with a CI diff
+# job), so no cross target needs a protobuf compiler installed.
+[build.env]
+passthrough = ["SOURCE_DATE_EPOCH"]

@@ -1,0 +1,13 @@
+{
+  "upstream": "https://github.com/osrg/gobgp",
+  "path": "api/",
+  "note": "Vendored unmodified. Regenerate with the procedure in README.md.",
+  "files": {
+    "attribute.proto": "d0a942f22f2e204103d08623127c7ac6195e3bcc1aec78c5a6e759efb98e5ba0",
+    "capability.proto": "e70485b06564b87795a0a005677711e099ece9d11443107692fa9cab0760bc6d",
+    "common.proto": "87cb2ebc674d55654b2668f2daec23a0f6f72fa48c9248a5b99f51ac5e52bc99",
+    "extcom.proto": "6554368e6f70de73dc8c580b7c7a6eed603947f643890a8ee45365f3fd6ec892",
+    "gobgp.proto": "bb68cb2923cc4fccf70db9284d4fd58a93b5f958e9166244c48112a6fc9334a9",
+    "nlri.proto": "ca022cbcb2668a4a3434faf2a8eed94f84ed8afb19b1fbfd3e53de8280f4bdcc"
+  }
+}

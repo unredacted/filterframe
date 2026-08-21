@@ -1,0 +1,23 @@
+[package]
+name = "filterframe-policy"
+description = "Reads the active mitigation set from an external policy engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+filterframe-common.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The stub server in tests/ needs a listener and the test macro. `rt` and
+# `macros` are already on via the workspace features; `net` and `io-util` carry
+# the TcpListener and the read/write halves.
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }

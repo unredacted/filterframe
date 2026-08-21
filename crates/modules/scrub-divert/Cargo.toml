@@ -1,0 +1,19 @@
+[package]
+name = "filterframe-scrub-divert"
+description = "The slow mitigation tier: divert a prefix to a scrubbing provider and back."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+filterframe-common.workspace = true
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The journal format is a persisted contract, so its round-trip is tested.
+serde_json.workspace = true
