@@ -157,7 +157,10 @@ jobs:
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends systemd >/dev/null
 
-            dpkg -i "${{ steps.deb.outputs.path }}"
+            # Install with apt, not dpkg, so declared dependencies are actually
+            # resolved. `dpkg -i` leaves them unsatisfied and the check then
+            # passes on a package that would not install cleanly on a real host.
+            apt-get install -y -qq "$PWD/${{ steps.deb.outputs.path }}" >/dev/null
 
             # The unit must be valid to systemd itself, not merely present.
             # `systemd-analyze verify` exits non-zero on a malformed unit and on
@@ -175,7 +178,7 @@ jobs:
             filterframe version
             filterframe --help >/dev/null
 
-            dpkg -r filterframe
+            apt-get remove -y -qq filterframe >/dev/null
           '
 
       - uses: actions/upload-artifact@v7
